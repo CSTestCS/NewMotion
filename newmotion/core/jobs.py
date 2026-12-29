@@ -1,6 +1,28 @@
 """Progress reporting and cancellation shared by every long-running stage."""
 from __future__ import annotations
 
+import os
+import sys
+
+
+def total_memory() -> int:
+    """Physical memory of this computer in bytes."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in ("total", "avail", "page", "page_avail", "virt", "virt_avail", "ext")]
+
+            s = Status(length=ctypes.sizeof(Status))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+                return int(s.total)
+        else:
+            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 8 << 30
+
 
 class Cancelled(Exception):
     pass

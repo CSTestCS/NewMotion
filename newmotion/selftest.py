@@ -100,6 +100,13 @@ def _run(out: Path, args, say):
         return
 
     models.download_models(Progress())
+    used, run_model = {}, models.run_model
+
+    def noted(name, feeds):
+        used[name] = None
+        return run_model(name, feeds)
+
+    models.run_model = noted
     say("models ready")
     win.go(0)
     win.import_video(args[0])
@@ -128,6 +135,10 @@ def _run(out: Path, args, say):
     win.pages[3].track()
     settle()
     say("motion:", win.pages[3].motion_text.text())
+    say("device:", models.device_report())
+    say("networks:", *used)
+    assert not models._untunable, f"could not adapt {models._untunable}"
+    assert any("@any" in n for n in used)
     m = win.project.motions[best.id]
     assert np.isfinite(m.local).all() and np.isfinite(m.root).all() and m.valid.sum() > 5
     win.pages[3].transport.seek(int(np.flatnonzero(m.valid)[m.valid.sum() // 2]))

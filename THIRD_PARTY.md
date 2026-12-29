@@ -15,7 +15,11 @@ NewMotion downloads these network files on first use, each pinned to a revision 
 | Scene depth | Depth Anything 3 Small | Apache-2.0 |
 
 The application bundles Python (PSF), Qt and PySide6 (LGPL-3.0, dynamically linked), NumPy and SciPy (BSD), OpenCV
-(Apache-2.0), PyAV (BSD) with FFmpeg (LGPL/GPL, dynamically linked), ONNX Runtime (MIT) and moderngl (MIT).
+(Apache-2.0), PyAV (BSD) with FFmpeg (LGPL/GPL, dynamically linked), ONNX Runtime (MIT), ONNX (Apache-2.0) with Protocol Buffers (BSD),
+and moderngl (MIT).
+
+Two of the networks are also kept in a variant that accepts other input sizes, made on your computer from the
+downloaded files. Their weights are unchanged (see `newmotion/core/tune.py`).
 
 `tests/data/sample.mp4` is a short, resized excerpt of *Tears of Steel*, (CC) Blender Foundation | mango.blender.org,
 licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).

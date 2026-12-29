@@ -20,7 +20,7 @@ import numpy as np
 from ..core import models, rot, solver
 from ..core import skeleton as sk
 from ..core.camera import Cameras, relative_depth_term, reprojection_term, robust
-from ..core.jobs import Progress
+from ..core.jobs import Progress, total_memory
 from ..core.project import Motion, Project
 from ..core.solver import PointSet, Pose
 from .calibrate import FLIP, estimate_pose_tta, fit_fingers, initial_pose, metres_per_pixel
@@ -47,6 +47,8 @@ class Evidence:
     seen: np.ndarray  # (T,) detected in this frame
     outline: list  # per frame: (distance outside the outline in px, scale, x0, y0) or None
     size: np.ndarray  # (T,) height of the figure in pixels
+    close: "CloseUps | None" = None
+    looks: int = 0  # frames measured by the network; the others were carried over from their neighbours
 
 
 # -- gathering ----------------------------------------------------------------------------------
@@ -80,37 +82,198 @@ def _keypoint_box(k, w, h):
     return np.array([max(lo[0] - pad, 0), max(lo[1] - pad - top, 0), min(hi[0] + pad, w), min(hi[1] + pad, h)])
 
 
+def _joint_boxes(ev: "Evidence"):
+    out = np.full((len(ev.kps), 4), np.nan)
+    for i in np.flatnonzero(ev.seen):
+        k = ev.kps[i]
+        p = k[k[:, 3] > 0.3, :2]
+        p = p if len(p) > 3 else k[5:17, :2]
+        out[i] = np.r_[p.min(0), p.max(0)]
+    return out
+
+
+class CloseUps:
+    """Grey pictures of the character's surroundings, kept so that no frame is decoded again."""
+
+    def __init__(self, video, a: int, boxes: np.ndarray, budget: int | None = None):
+        """``boxes`` (T, 4): where the character is, NaN for frames that are never needed."""
+        self.video, self.a, self.boxes = video, a, boxes
+        self.shape = (video.height, video.width)
+        size = np.nanmax(boxes[:, 2:] - boxes[:, :2])
+        self.k = max(1, int(size // 720))  # huge figures are reduced by whole pixels
+        self.budget = budget or min(512 << 20, total_memory() // 20)
+        self.kept, self.used = {}, 0
+        self.recent = {}  # the latest ones are at hand even when the store is full
+
+    def add(self, i, img):
+        """Store frame ``i`` and return (picture, x, y) with the offset in reduced pixels."""
+        if i in self.kept or i in self.recent:
+            return self.kept.get(i) or self.recent[i]
+        k = self.k
+        x0, y0, x1, y1 = self.boxes[i]
+        pad = 0.5 * max(x1 - x0, y1 - y0) + 40
+        h, w = self.shape
+        x0, y0 = int(max(x0 - pad, 0)) // k, int(max(y0 - pad, 0)) // k
+        x1, y1 = int(min(x1 + pad, w)) // k, int(min(y1 + pad, h)) // k
+        g = cv2.cvtColor(img[y0 * k : y1 * k, x0 * k : x1 * k], cv2.COLOR_BGR2GRAY)
+        if k > 1:
+            g = cv2.resize(g, (x1 - x0, y1 - y0), interpolation=cv2.INTER_AREA)
+        out = (g, x0, y0)
+        if self.used + g.nbytes <= self.budget:
+            self.kept[i] = out
+            self.used += g.nbytes
+        else:
+            self.recent[i] = out
+            while len(self.recent) > 16:
+                del self.recent[next(iter(self.recent))]
+        return out
+
+    def get(self, i):
+        return self.kept.get(i) or self.recent.get(i) or self.add(i, self.video[self.a + i])
+
+    def follow(self, i, j, points, window, check=False):
+        """Follow ``points`` (M, 2), in full-size pixels, from frame ``i`` to ``j``.
+
+        Returns the new positions, which of them were found, and the round-trip error if ``check``.
+        """
+        (A, ax, ay), (B, bx, by) = self.get(i), self.get(j)
+        x0, y0 = max(ax, bx), max(ay, by)
+        x1, y1 = min(ax + A.shape[1], bx + B.shape[1]), min(ay + A.shape[0], by + B.shape[0])
+        k = self.k
+        win = int(np.clip(window / k, 11, 41)) | 1
+        n = len(points)
+        if x1 - x0 <= 2 * win or y1 - y0 <= 2 * win:
+            return points.copy(), np.zeros(n, bool), np.full(n, 1e3)
+        A, B = A[y0 - ay : y1 - ay, x0 - ax : x1 - ax], B[y0 - by : y1 - by, x0 - bx : x1 - bx]
+        half = (k - 1) / 2
+        p = ((points - half) / k - [x0, y0]).astype(np.float32)[:, None]
+        lk = dict(winSize=(win, win), maxLevel=3, criteria=(3, 25, 0.02), minEigThreshold=5e-4)
+        q, st, _ = cv2.calcOpticalFlowPyrLK(A, B, p, None, **lk)
+        ok, err = st[:, 0] > 0, np.zeros(n)
+        if check:
+            back, s2, _ = cv2.calcOpticalFlowPyrLK(B, A, q, None, **lk)
+            err = np.linalg.norm(back - p, axis=2)[:, 0] * k
+            ok &= s2[:, 0] > 0
+        return (q[:, 0].astype(float) + [x0, y0]) * k + half, ok, err
+
+
+def _in_between(close: CloseUps, i, j, ki, kj, size, rule):
+    """Joints of the frames between ``i`` and ``j``, carried there by the moving pixels from both sides.
+
+    Returns ``None`` when the two sides do not lead to the same place: the network has to look itself.
+    """
+    jump, close_enough, misses = rule
+    if (np.abs(ki[_CORE, 3] - kj[_CORE, 3]) > jump).any():
+        return None  # something appears or disappears
+    n = j - i
+    sure = np.minimum(ki[:, 3], kj[:, 3]) > 0.3
+    still = np.linalg.norm(ki[:, :2] - kj[:, :2], axis=1) < 0.012 * size
+    ahead, back = [ki[:, :2]], [kj[:, :2]]
+    found_a, found_b = [np.ones(len(ki), bool)], [np.ones(len(ki), bool)]
+    for m in range(1, n):
+        p, ok, _ = close.follow(i + m - 1, i + m, ahead[-1], 0.06 * size)
+        ahead.append(p)
+        found_a.append(ok & found_a[-1])
+        p, ok, _ = close.follow(j - m + 1, j - m, back[-1], 0.06 * size)
+        back.append(p)
+        found_b.append(ok & found_b[-1])
+    out = np.empty((n - 1, *ki.shape))
+    for m in range(1, n):
+        u = m / n
+        a, b = ahead[m], back[n - m]
+        agree = found_a[m] & found_b[n - m] & (np.linalg.norm(a - b, axis=1) < close_enough * size)
+        if (sure & ~agree & ~still)[_CORE].sum() > misses:
+            return None
+        k = (1 - u) * ki + u * kj  # depth changes slowly
+        k[:, 3] = np.minimum(ki[:, 3], kj[:, 3])  # a guess on either side is no evidence
+        k[agree, :2] = ((1 - u) * a + u * b)[agree]
+        k[~agree & ~still, 3] *= 0.5
+        out[m - 1] = k
+    return out
+
+
+# When frames may be carried over from their neighbours: largest change of a joint's confidence, how closely the
+# two directions must agree (share of the figure's height), and how many joints may fail.
+EASY = (0.5, 0.04, 1)
+STRICT = (0.35, 0.015, 0)  # part of the body is outside the picture, so what is left matters more
+_CORE = np.arange(5, 17)  # shoulders to ankles
+LOOKS_PER_SECOND = 12.5  # how often the network looks at least; in between it does so when needed
+
+
 def gather(project: Project, video, cid, a, b, opt: Options, progress: Progress) -> Evidence:
     from .scene import PeopleMask
 
     people = PeopleMask(project)
     n = b - a
     kps, seen, outline, size = np.zeros((n, 133, 4)), np.zeros(n, bool), [None] * n, np.zeros(n)
+    boxes = np.full((n, 4), np.nan)
     for i in range(n):
-        f = a + i
-        progress(i / n, f"Tracking frame {f + 1}")
-        box = project.box_at(cid, f)
-        if box is None:
-            continue
-        img = video[f]
-        if i and seen[i - 1]:
-            q = _keypoint_box(kps[i - 1], video.width, video.height)
+        box = project.box_at(cid, a + i)
+        if box is not None:
+            boxes[i] = box
+            size[i] = box[3] - box[1]
+    present = np.isfinite(boxes[:, 0])
+    close = CloseUps(video, a, boxes)
+    step = max(1, round(project.fps / LOOKS_PER_SECOND))
+    looks = 0
+
+    def look(i, img, near=None):
+        """Measure the joints of frame ``i``; ``near`` is a frame that was measured already."""
+        nonlocal looks
+        box = boxes[i]
+        if near is not None:
+            q = _keypoint_box(kps[near], video.width, video.height)
             if q is not None:  # join the scan box with where the body was a moment ago
                 iw = np.minimum(q[2:], box[2:]) - np.maximum(q[:2], box[:2])
                 if (iw > 0).all() and np.prod(iw) > 0.4 * min(np.prod(q[2:] - q[:2]), np.prod(box[2:] - box[:2])):
                     box = np.r_[np.minimum(box[:2], q[:2]), np.maximum(box[2:], q[2:])] * 0.5 + box * 0.5
         kps[i] = estimate_pose_tta(img, box) if opt.accurate_pose else models.estimate_pose(img, box)
-        seen[i] = True
         size[i] = box[3] - box[1]
+        looks += 1
         if opt.outline:
-            others = [k for _, k, c in people.people(f) if c != cid]
+            others = [k for _, k, c in people.people(a + i) if c != cid]
             m, info = _outline(img, box, kps[i], others)
             if m is not None:
                 outline[i] = info
                 _discount_outside(kps[i], info)
+
+    def fill(i, j, imgs):
+        if j - i < 2:
+            return
+        edge = np.array([video.width, video.height]) - 2
+        cut = any((boxes[t, :2] < 2).any() or (boxes[t, 2:] > edge).any() for t in (i, j))
+        k = _in_between(close, i, j, kps[i], kps[j], max(size[i], size[j], 40.0), STRICT if cut else EASY)
+        if k is not None:
+            kps[i + 1 : j] = k
+            size[i + 1 : j] = np.interp(np.arange(i + 1, j), [i, j], [size[i], size[j]])
+            return
+        m = (i + j) // 2
+        look(m, imgs[m], i)
+        fill(i, m, imgs)
+        fill(m, j, imgs)
+
+    last, imgs = None, {}  # the last measured frame and the pictures since
+    for f, img in video.ahead(a + np.flatnonzero(present)):
+        i = int(f - a)
+        progress(i / n, f"Tracking frame {f + 1}")
+        close.add(i, img)
+        imgs[i] = img
+        seen[i] = True
+        broken = i and not present[i - 1]
+        ends = i == n - 1 or not present[i + 1]
+        if last is None or broken:
+            look(i, img)
+        elif i - last >= step or ends:
+            look(i, img, last)
+            fill(last, i, imgs)
+        else:
+            continue
+        last, imgs = i, {}
     idx = np.flatnonzero(seen)
     kps[idx] = lift(kps[idx], a + idx, project.fps, project.width, project.height)
-    return Evidence(a, kps, seen, outline, size)
+    ev = Evidence(a, kps, seen, outline, size, close)
+    ev.looks = looks
+    return ev
 
 
 def _outline(img, box, k, others):
@@ -187,36 +350,27 @@ def visible_markers(pose, offs, cams, joints, own, seg, radius):
     return vis, uv, z
 
 
-def follow_markers(video, ev: Evidence, uv, vis, progress: Progress) -> Flow:
-    """Optical flow measured exactly at the projected markers, checked forwards and backwards."""
+def follow_markers(close: CloseUps, ev: Evidence, uv, vis, progress: Progress, first=0) -> Flow:
+    """Optical flow measured exactly at the projected markers, checked forwards and backwards.
+
+    ``first`` is the position of the evidence's first frame within ``close``.
+    """
     t, m = uv.shape[:2]
     move, weight = np.zeros((max(t - 1, 0), m, 2)), np.zeros((max(t - 1, 0), m))
-    prev = None
-    for i in range(t):
+    for i in range(1, t):
         if i % 8 == 0:
             progress(i / t, "Following bone markers")
-        gray = cv2.cvtColor(video[ev.a + i], cv2.COLOR_BGR2GRAY)
-        if prev is not None and ev.seen[i - 1] and ev.seen[i]:
-            h, w = gray.shape
-            p0 = uv[i - 1].astype(np.float32)
-            win = int(np.clip(0.055 * ev.size[i - 1], 11, 41)) | 1
-            pad = win + int(0.4 * ev.size[i - 1]) + 8
-            x0, y0 = np.maximum(p0.min(0) - pad, 0).astype(int)
-            x1, y1 = np.minimum(p0.max(0) + pad, [w, h]).astype(int)
-            if x1 - x0 > 2 * win and y1 - y0 > 2 * win:
-                A, B = prev[y0:y1, x0:x1], gray[y0:y1, x0:x1]
-                q0 = (p0 - [x0, y0]).astype(np.float32)[:, None]
-                lk = dict(winSize=(win, win), maxLevel=3, criteria=(3, 25, 0.02), minEigThreshold=5e-4)
-                q1, s1, e1 = cv2.calcOpticalFlowPyrLK(A, B, q0, None, **lk)
-                back, s2, _ = cv2.calcOpticalFlowPyrLK(B, A, q1, None, **lk)
-                fb = np.linalg.norm(back - q0, axis=2)[:, 0]
-                tol = max(1.0, 0.006 * ev.size[i - 1])
-                ok = (s1[:, 0] > 0) & (s2[:, 0] > 0) & (fb < tol) & vis[i - 1] & vis[i]
-                if ev.outline[i - 1] is not None:
-                    ok &= _lookup(ev.outline[i - 1], p0) < 1
-                move[i - 1] = (q1 - q0)[:, 0]
-                weight[i - 1] = ok * np.exp(-fb / tol)
-        prev = gray
+        if not (ev.seen[i - 1] and ev.seen[i]):
+            continue
+        p0 = uv[i - 1]
+        near = np.isfinite(p0).all(1) & (np.abs(p0) < 1e5).all(1)
+        q, ok, err = close.follow(first + i - 1, first + i, np.where(near[:, None], p0, 0), 0.055 * ev.size[i - 1], True)
+        tol = max(1.0, 0.006 * ev.size[i - 1])
+        ok &= near & (err < tol) & vis[i - 1] & vis[i]
+        if ev.outline[i - 1] is not None:
+            ok &= _lookup(ev.outline[i - 1], p0) < 1
+        move[i - 1] = np.where(ok[:, None], q - p0, 0)
+        weight[i - 1] = ok * np.exp(-err / tol)
     return Flow(move, weight)
 
 
@@ -424,6 +578,8 @@ def fit_appearance(project, video, ev: Evidence, prop, cams, opt: Options, progr
     start = _fill_gaps(start, ev.seen)
     size = np.interp(np.arange(n), idx, ev.size[idx])
     spans = windows(n)
+    if opt.markers and ev.close is None:
+        ev.close = CloseUps(video, ev.a, _joint_boxes(ev))
     parts, errs = [], []
     for k, (a, b) in enumerate(spans):
         sub = progress.sub(k / len(spans), (k + 1) / len(spans))
@@ -435,7 +591,7 @@ def fit_appearance(project, video, ev: Evidence, prop, cams, opt: Options, progr
         for _ in range(2 if opt.markers else 1):
             if opt.markers:
                 vis, uv, _ = visible_markers(pose, fit.offs, fit.cams, fit.mj, fit.mo, fit.mseg, prop.height / 1.8)
-                fit.flow = follow_markers(video, e, uv, vis, sub.sub(0.35, 0.6))
+                fit.flow = follow_markers(ev.close, e, uv, vis, sub.sub(0.35, 0.6), a)
             if opt.contacts:
                 fit.find_contacts(pose)
             pose = fit.run(pose, 10, 1e-3)
@@ -478,6 +634,7 @@ def track_character(project: Project, video, cid: int, opt: Options | None = Non
     total = sum(b - a for a, b in runs)
     motion = Motion(np.tile(np.eye(3), (T, sk.N, 1, 1)), np.zeros((T, 3)), np.zeros(T, bool), np.zeros(T))
     done, errs = 0, []
+    models.make_room(keep=("rtmw3d", "motionbert", "sam/") if opt.outline else ("rtmw3d", "motionbert"))
     for a, b in runs:
         sub = progress.sub(done / total * 0.98, (done + b - a) / total * 0.98)
         ev = gather(project, video, cid, a, b, opt, sub.sub(0, 0.75))
@@ -488,6 +645,7 @@ def track_character(project: Project, video, cid: int, opt: Options | None = Non
         motion.confidence[a:b] = np.clip(ev.kps[:, :17, 3].mean(1) / 0.75, 0, 1)
         errs.append((e, b - a))
         done += b - a
+    models.make_room()
     motion.error_px = float(np.average([e for e, _ in errs], weights=[n for _, n in errs]))
     project.motions[cid] = motion
     progress(0.985, "Settling onto the floor")

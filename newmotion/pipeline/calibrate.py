@@ -300,15 +300,26 @@ def auto_rig(project: Project, video, cid: int, det_indices, height=1.75, progre
     """Propose a full skeleton on each still."""
     progress = progress or Progress()
     d = project.detections
-    views = []
+    n, frames = len(det_indices), [int(d.frame[k]) for k in det_indices]
+    # One network after the other, so that small computers need not hold them all.
+    models.make_room(keep=("rtmw3d",))
+    poses = []
     for i, k in enumerate(det_indices):
-        progress(i / (len(det_indices) + 1), f"Reading still {i + 1} of {len(det_indices)}")
-        f = int(d.frame[k])
-        img = video[f]
-        _, _, focal = models.estimate_depth(img)
+        progress(0.5 * i / n, f"Reading still {i + 1} of {n}")
         # Averaging with the mirrored image removes most of the detector's own bias.
-        kps = _lifted_still(project, k, estimate_pose_tta(img, d.box[k]))
-        views.append(RigView(f, focal, kps, np.zeros((sk.N, 3)), np.tile(np.eye(3), (sk.N, 1, 1)), np.zeros(sk.N, bool), np.zeros(sk.N, bool), d.box[k].astype(float)))
+        poses.append(estimate_pose_tta(video[frames[i]], d.box[k]))
+    models.make_room(keep=("da3",))
+    focals = []
+    for i, f in enumerate(frames):
+        progress(0.5 + 0.25 * i / n, "Reading the lens")
+        focals.append(models.estimate_depth(video[f])[2])
+    models.make_room(keep=("motionbert",))
+    progress(0.75, "Reading the depth of the joints")
+    lifted = _lift_stills(project, det_indices, poses)
+    views = [
+        RigView(f, focal, kps, np.zeros((sk.N, 3)), np.tile(np.eye(3), (sk.N, 1, 1)), np.zeros(sk.N, bool), np.zeros(sk.N, bool), d.box[k].astype(float))
+        for k, f, focal, kps in zip(det_indices, frames, focals, lifted)
+    ]
     progress(0.9, "Placing the skeleton")
     rig = Rig(views, height)
     place_skeleton(rig, (project.width / 2, project.height / 2))
@@ -316,14 +327,27 @@ def auto_rig(project: Project, video, cid: int, det_indices, height=1.75, progre
     return rig
 
 
-def _lifted_still(project, k, kps):
-    """Take joint depths for a still from the motion around it."""
+def _lift_stills(project, picks, stills):
+    """Take the joint depths of stills from the motion around them."""
     d = project.detections
-    f = int(d.frame[k])
-    near = np.flatnonzero((d.track == d.track[k]) & (np.abs(d.frame - f) <= 4 * project.fps))
-    seq = d.kps[near].astype(float)
-    seq[near == k] = kps
-    return lift(seq, d.frame[near], project.fps, project.width, project.height)[np.flatnonzero(near == k)[0]]
+    reach = 4 * project.fps
+    out = list(stills)
+    todo = sorted(range(len(picks)), key=lambda i: int(d.frame[picks[i]]))
+    while todo:
+        # Stills from one stretch of video share one look at its motion.
+        group = [todo.pop(0)]
+        while todo and d.track[picks[todo[0]]] == d.track[picks[group[0]]] and d.frame[picks[todo[0]]] - d.frame[picks[group[-1]]] <= reach:
+            group.append(todo.pop(0))
+        lo, hi = d.frame[picks[group[0]]] - reach, d.frame[picks[group[-1]]] + reach
+        near = np.flatnonzero((d.track == d.track[picks[group[0]]]) & (d.frame >= lo) & (d.frame <= hi))
+        seq = d.kps[near].astype(float)
+        at = [int(np.flatnonzero(near == picks[i])[0]) for i in group]
+        for i, k in zip(group, at):
+            seq[k] = stills[i]
+        seq = lift(seq, d.frame[near], project.fps, project.width, project.height)
+        for i, k in zip(group, at):
+            out[i] = seq[k]
+    return out
 
 
 _FLIP_KP = np.arange(133)

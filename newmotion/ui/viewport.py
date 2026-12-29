@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 import cv2
 import moderngl
 import numpy as np
-from PySide6.QtCore import QByteArray, QSettings, Qt, Signal
+from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QOpenGLContext, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -97,6 +98,32 @@ def _perspective(fy, aspect, near=0.05, far=200.0):
     return m
 
 
+_A, _B = np.array(sk.SEGMENTS).T
+
+
+def bone_shapes(P, R):
+    """Triangles (N, 3) and colours (N, 4) of the bones of one pose."""
+    d = P[_B] - P[_A]
+    n = np.linalg.norm(d, axis=1)
+    k = n >= 1e-6
+    a, b, d, n = P[_A][k], P[_B][k], d[k], n[k]
+    front = np.einsum("nij,nj->ni", R[_A][k], np.asarray(sk.FRONT)[_A][k])
+    side = rot.unit(np.cross(d, front))
+    w = np.minimum(0.09 * n, 0.022)[:, None]
+    c = a + 0.16 * d
+    ring = np.stack([front * w, side * w, -front * w, -side * w], 1)
+    after = np.roll(ring, -1, 1)
+    mid = (ring + after) / 2
+    # The front half is blue and the back half orange, as in the rig editor.
+    ahead = np.einsum("nqi,ni->nq", mid, front) > 0
+    base = np.where(ahead[..., None], [0.22, 0.78, 0.96], [1.0, 0.54, 0.24])
+    lit = 0.55 + 0.45 * np.maximum(rot.unit(mid) @ np.array([0.4, 0.8, 0.45]), 0)
+    col = np.concatenate([base * lit[..., None], np.ones((*lit.shape, 1))], 2)
+    q, r = c[:, None] + ring, c[:, None] + after
+    A, B = (np.broadcast_to(x[:, None], q.shape) for x in (a, b))
+    return np.stack([A, q, r, B, r, q], 2).reshape(-1, 3), np.repeat(col.reshape(-1, 4), 6, 0)
+
+
 class Viewport(QOpenGLWidget):
     key_pressed = Signal(object)
     failed = Signal(str)
@@ -120,6 +147,20 @@ class Viewport(QOpenGLWidget):
         self._video = None
         self._mouse = None
         self._meshes, self._scan, self._remap = [], None, None
+        # While things move, slow graphics draw part of the scanned points; a still picture always has all of them.
+        self._detail, self._moving = 1.0, False
+        self._rest = QTimer(self, singleShot=True, interval=250)
+        self._rest.timeout.connect(self._settle)
+
+    def _move(self):
+        self._moving = True
+        self._rest.start()
+        self.update()
+
+    def _settle(self):
+        self._moving = False
+        if self._detail < 1:
+            self.update()
 
     # -- data --------------------------------------------------------------------------
     def set_motion(self, pos, rots, valid=None):
@@ -145,7 +186,7 @@ class Viewport(QOpenGLWidget):
             li = self.scene.shot_location[i] if i < len(self.scene.shot_location) else 0
             if li != self.location:
                 self.location, self._dirty_scan = li, True
-        self.update()
+        self._move()
 
     def focus_character(self):
         if self.bone_pos is not None:
@@ -229,7 +270,9 @@ class Viewport(QOpenGLWidget):
         loc = self.scene.locations[self.location]
         if len(loc.points):
             d = np.zeros(len(loc.points), [("p", "f4", 3), ("c", "f4", 4)])
-            d["p"], d["c"][:, :3], d["c"][:, 3] = loc.points, loc.colors / 255.0, 1
+            # In random order, any first part of the points shows the whole place.
+            o = np.random.default_rng(0).permutation(len(d))
+            d["p"], d["c"][:, :3], d["c"][:, 3] = loc.points[o], loc.colors[o] / 255.0, 1
             vbo = self.ctx.buffer(d.tobytes())
             self._scan = (self.ctx.vertex_array(self.flat, [(vbo, "3f 4f", "in_pos", "in_col")]), vbo, len(d))
 
@@ -275,6 +318,7 @@ class Viewport(QOpenGLWidget):
         if self.ctx is None:
             return
         c = self.ctx
+        start, moving = time.perf_counter(), self._moving
         ratio = self.devicePixelRatioF()
         fbo = c.detect_framebuffer(self.defaultFramebufferObject())
         fbo.use()
@@ -296,13 +340,25 @@ class Viewport(QOpenGLWidget):
         if self.layers["grid"] and not (film and self.layers["video"]):
             self._grid()
         if self._scan and self.layers["scan"] and not (film and self.layers["video"]):
-            self._scan[0].render(moderngl.POINTS)
+            part = self._detail if moving else 1.0
+            self.flat["u_size"].value = 0.022 * self.height() * ratio * min(part**-0.5, 2.0)
+            self._scan[0].render(moderngl.POINTS, max(1, int(self._scan[2] * part)))
         if self.layers["path"] and not film:
             self._path()
         if self.layers["mesh"] and self.character is not None and self.globals is not None:
             self._mesh(vp, eye)
         if self.layers["skeleton"] and self.bone_pos is not None:
             self._skeleton(self.character is not None and self.layers["mesh"])
+        if moving:
+            c.finish()
+            self._pace((time.perf_counter() - start) * 1000)
+
+    def _pace(self, ms):
+        """Aim for 25 ms per picture."""
+        if ms > 30:
+            self._detail = max(0.03, self._detail * max(0.3, 25 / ms))
+        elif ms < 16:
+            self._detail = min(1.0, self._detail * 1.25)
 
     def _draw_video(self, rect):
         img = self._video
@@ -368,30 +424,10 @@ class Viewport(QOpenGLWidget):
     def _skeleton(self, overlay):
         f = min(self.frame, len(self.bone_pos) - 1)
         P, R = self.bone_pos[f], self.bone_rot[f]
-        tris, cols = [], []
-        light = np.array([0.4, 0.8, 0.45])
-        for a, b in sk.SEGMENTS:
-            d = P[b] - P[a]
-            n = np.linalg.norm(d)
-            if n < 1e-6:
-                continue
-            front = R[a] @ sk.FRONT[a]
-            side = rot.unit(np.cross(d, front))
-            w = min(0.09 * n, 0.022)
-            c = P[a] + 0.16 * d
-            ring = [c + front * w, c + side * w, c - front * w, c - side * w]
-            for i in range(4):
-                q, r = ring[i], ring[(i + 1) % 4]
-                mid = (q + r) / 2 - c
-                # The front half is blue and the back half orange, as in the rig editor.
-                base = np.array([0.22, 0.78, 0.96]) if mid @ front > 0 else np.array([1.0, 0.54, 0.24])
-                nn = rot.unit(mid)
-                col = np.r_[base * (0.55 + 0.45 * max(nn @ light, 0)), 1]
-                tris += [P[a], q, r, P[b], r, q]
-                cols += [col] * 6
+        tris, cols = bone_shapes(P, R)
         for j in (sk.INDEX["LeftUpLeg"], sk.INDEX["RightUpLeg"]):
             self._draw([P[0], P[j]], (0.8, 0.82, 0.86, 1), moderngl.LINES, not overlay)
-        self._draw(tris, np.array(cols), moderngl.TRIANGLES, not overlay)
+        self._draw(tris, cols, moderngl.TRIANGLES, not overlay)
 
     # -- navigation -----------------------------------------------------------------------------
     def mousePressEvent(self, e):
@@ -410,11 +446,11 @@ class Viewport(QOpenGLWidget):
             back = rot.exp([0, self.yaw, 0]) @ rot.exp([-self.pitch, 0, 0])
             k = self.dist * 0.0016
             self.target = self.target + back @ np.array([-d.x() * k, d.y() * k, 0])
-        self.update()
+        self._move()
 
     def wheelEvent(self, e):
         self.dist = float(np.clip(self.dist * 0.88 ** (e.angleDelta().y() / 120), 0.4, 80))
-        self.update()
+        self._move()
 
     def keyPressEvent(self, e):
         self.key_pressed.emit(e)

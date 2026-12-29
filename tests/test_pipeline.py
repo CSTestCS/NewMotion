@@ -131,6 +131,9 @@ def test_joints_cut_off_by_the_picture_are_not_believed():
     cut[15:23, 1] = 370
     g = guessed_joints(cut, (400, 1280), np.array([240, 60, 360, 399]))
     assert g[13:23].all() and not g[:13].any()
+    # Something in front of a complete figure may stretch the box to the edge: feet that are clearly seen stay.
+    k[:, 3] = 0.87
+    assert not guessed_joints(k, (720, 1280), np.array([240, 60, 360, 719])).any()
 
 
 def test_scale_from_known_proportions():
@@ -164,3 +167,72 @@ def test_project_round_trip(tmp_path):
     (tmp_path / "bad.nmproj").write_bytes(b"nonsense")
     with pytest.raises(ProjectError):
         Project.load(tmp_path / "bad.nmproj")
+
+
+def test_frames_decoded_ahead_are_the_same():
+    v, w = VideoReader(str(SAMPLE)), VideoReader(str(SAMPLE))
+    want = [0, 3, 4, 9, 20]
+    got = list(v.ahead(want))
+    assert [f for f, _ in got] == want
+    assert all(np.array_equal(img, w[f]) for f, img in got)
+    for f, _ in v.ahead(range(30)):  # stopping early must not hang
+        if f == 2:
+            break
+
+
+def test_errors_while_decoding_ahead_are_reported():
+    v = VideoReader(str(SAMPLE))
+    with pytest.raises(IndexError):
+        list(v.ahead([0, 1, 2, len(v) + 5]))
+
+
+class Clip:
+    """A textured wall sliding past, as a video."""
+
+    fps, width, height = 24.0, 400, 300
+
+    def __init__(self, step, scale=1):
+        self.width, self.height, self.step = 400 * scale, 300 * scale, step
+        self.wall = cv2.resize(textured(5), None, fx=scale, fy=scale)
+
+    def __getitem__(self, i):
+        x = i * self.step
+        return self.wall[: self.height, x : x + self.width]
+
+
+@pytest.mark.parametrize("scale", [1, 8])
+def test_points_are_followed_in_close_ups(scale):
+    clip = Clip(5 * scale, scale)
+    boxes = np.array([[150 - 5 * i, 60, 270 - 5 * i, 240] for i in range(4)], float) * scale
+    close = track.CloseUps(clip, 0, boxes)
+    assert (close.k > 1) == (scale > 1)
+    p = np.array([[200, 100], [210, 150], [190, 200]], float) * scale
+    q, ok, err = close.follow(0, 1, p, 12 * scale, True)
+    assert ok.all() and np.abs(q - (p - [5 * scale, 0])).max() < 0.3 * scale and err.max() < scale
+
+
+def test_frames_are_carried_over_only_when_both_sides_agree():
+    clip = Clip(5)
+    boxes = np.array([[150 - 5 * i, 60, 270 - 5 * i, 240] for i in range(4)], float)
+    close = track.CloseUps(clip, 0, boxes)
+    g = np.random.default_rng(0)
+    a = np.c_[g.uniform([160, 80], [260, 220], (133, 2)), np.zeros(133), np.full(133, 0.9)]
+    b = a - [10, 0, 0, 0]
+    mid = track._in_between(close, 0, 2, a, b, 180, track.EASY)
+    assert mid is not None and np.median(np.abs(mid[0, :, :2] - (a - [5, 0, 0, 0])[:, :2])) < 0.5
+    # The joints moved differently from the picture: the network has to look.
+    b[9:15, 0] += 40
+    assert track._in_between(close, 0, 2, a, b, 180, track.EASY) is None
+    # A joint that is only guessed on one side is no evidence in between.
+    b = a - [10, 0, 0, 0]
+    b[60, 3] = 0.1
+    assert track._in_between(close, 0, 2, a, b, 180, track.EASY)[0, 60, 3] <= 0.1
+
+
+def test_a_full_store_still_serves_the_latest_pictures():
+    clip = Clip(5)
+    boxes = np.tile([100.0, 60, 220, 240], (40, 1))
+    close = track.CloseUps(clip, 0, boxes, budget=1)
+    for i in range(40):
+        close.add(i, clip[i % 4])
+    assert not close.kept and 39 in close.recent and len(close.recent) <= 16

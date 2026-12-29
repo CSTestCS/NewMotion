@@ -40,8 +40,8 @@ def find_shots(video: VideoReader, progress: Progress) -> list[tuple[int, int]]:
     """Locate cuts: abrupt changes across which the image content cannot be followed."""
     prev, diffs = None, np.zeros(len(video))
     prev_h, corr = None, np.ones(len(video))
-    for i in range(len(video)):
-        small = cv2.resize(video[i], (96, 54), interpolation=cv2.INTER_AREA)
+    for i, img in video.ahead(range(len(video)), 6):
+        small = cv2.resize(img, (96, 54), interpolation=cv2.INTER_AREA)
         lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
         h = cv2.calcHist([small], [0, 1, 2], None, [6, 6, 6], [0, 256] * 3).ravel()
         h = np.sqrt(h / h.sum())
@@ -407,8 +407,8 @@ def scan(video: VideoReader, progress: Progress | None = None, samples_per_secon
     frames = sample_frames(p.shots, p.sample_step)
     rows, people = None, 0
     sub = progress.sub(0.08, 0.98)
-    for i, f in enumerate(frames):
-        img = video[f]
+    models.make_room(keep=("yolox", "rtmw3d", "reid"))
+    for i, (f, img) in enumerate(video.ahead(frames)):
         sub(i / len(frames), f"Looking for characters ({people} sightings, frame {f + 1} of {len(video)})")
         boxes = models.detect_people(img)
         if len(boxes):
@@ -422,6 +422,7 @@ def scan(video: VideoReader, progress: Progress | None = None, samples_per_secon
         rows = [describe(video[0], 0, np.zeros((0, 5)), faces)]
     p.detections = Detections(**{f: np.concatenate([getattr(r, f) for r in rows]) for f in Detections.FIELDS})
     progress(0.98, "Matching characters across shots")
+    models.make_room(keep=("motionbert",))
     link_tracks(p.detections, p.shots, p.sample_step)
     lift_tracks(p)
     assign_characters(p)

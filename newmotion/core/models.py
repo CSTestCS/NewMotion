@@ -7,9 +7,11 @@ used here are published under permissive licences (Apache-2.0 or MIT).
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -17,7 +19,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .jobs import Progress
+from . import tune
+from .jobs import Progress, total_memory
 from .model_manifest import MANIFEST, ModelFile
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
@@ -101,37 +104,159 @@ def download_models(progress: Progress | None = None):
 
 # ---------------------------------------------------------------------------
 _sessions: dict[str, object] = {}
-_lock = threading.Lock()
-_force_cpu = os.environ.get("NEWMOTION_CPU") == "1"
+_lock = threading.RLock()
+_force = "cpu" if os.environ.get("NEWMOTION_CPU") == "1" else "gpu" if os.environ.get("NEWMOTION_GPU") == "1" else None
+_choice: dict | None = None
+_untunable: set[str] = set()
+_BENCH = "rtmw3d_x.onnx"  # by far the most used network
+
+
+def _gpu_provider():
+    import onnxruntime as ort
+
+    avail = ort.get_available_providers()
+    return next((p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if p in avail), None)
 
 
 def device_name() -> str:
-    import onnxruntime as ort
-
-    if _force_cpu:
+    gpu = _gpu_provider()
+    if gpu is None or _force == "cpu":
         return "CPU"
-    p = ort.get_available_providers()
-    return "GPU (DirectML)" if "DmlExecutionProvider" in p else "GPU (CUDA)" if "CUDAExecutionProvider" in p else "CPU"
+    label = "GPU (DirectML)" if gpu.startswith("Dml") else "GPU (CUDA)"
+    c = _choice or (_saved_choice() if _force is None else None)
+    if c and c["device"] == "cpu":
+        return "CPU (faster here than the GPU)"
+    return label
 
 
-def _make_session(name: str, cpu: bool):
+def device_report() -> str:
+    c = _choice or {}
+    return f"{device_name()}, pose network: " + (", ".join(f"{k} {c[k]:.0f} ms" for k in ("gpu", "cpu") if c.get(k)) or "not timed")
+
+
+def _hardware_key() -> str:
+    """Changes when the processor, graphics cards or runtime change, so that the choice is made again."""
+    import platform
+
     import onnxruntime as ort
 
-    so = ort.SessionOptions()
-    so.log_severity_level = 3
-    providers = ["CPUExecutionProvider"]
-    if not cpu:
-        avail = ort.get_available_providers()
-        if "DmlExecutionProvider" in avail:
-            so.enable_mem_pattern = False
-            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            providers.insert(0, "DmlExecutionProvider")
-        elif "CUDAExecutionProvider" in avail:
-            providers.insert(0, "CUDAExecutionProvider")
-    path = models_dir() / name
+    parts = [ort.__version__, platform.processor(), str(os.cpu_count())]
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Device(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("name", wintypes.WCHAR * 32), ("text", wintypes.WCHAR * 128), ("flags", wintypes.DWORD), ("id", wintypes.WCHAR * 128), ("key", wintypes.WCHAR * 128)]
+
+        names, i = set(), 0
+        d = Device(cb=ctypes.sizeof(Device))
+        while i < 64 and ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(d), 0):
+            names.add(d.text)
+            i += 1
+        parts += sorted(names)
+    return "|".join(parts)
+
+
+def _saved_choice():
+    try:
+        c = json.loads((models_dir() / "device.json").read_text("utf-8"))
+        return c if c["key"] == _hardware_key() and c["device"] in ("gpu", "cpu") else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _time_model(s, runs=2) -> float:
+    i = s.get_inputs()[0]
+    x = {i.name: np.zeros(i.shape, np.float32)}
+    s.run(None, x)  # the first run prepares kernels
+    best = 1e9
+    for _ in range(runs):
+        t = time.perf_counter()
+        s.run(None, x)
+        best = min(best, time.perf_counter() - t)
+    return best * 1000
+
+
+def _device() -> str:
+    """Weak integrated graphics can be slower than the processor: time both once and remember the winner."""
+    global _choice
+    if _force:
+        return _force
+    if _gpu_provider() is None:
+        return "cpu"
+    if _choice is None:
+        _choice = _saved_choice()
+    if _choice is None:
+        if not (models_dir() / _BENCH).is_file():
+            return "gpu"
+        c = {"key": _hardware_key(), "device": "gpu"}
+        try:
+            c["gpu"] = _time_model(_make_session(_BENCH, "gpu"))
+        except Exception:
+            c["device"] = "cpu"
+        else:
+            if c["gpu"] > 60:  # no processor gets near a proper graphics card
+                c["cpu"] = _time_model(_make_session(_BENCH, "cpu"))
+                if c["cpu"] < 0.9 * c["gpu"]:
+                    c["device"] = "cpu"
+        _choice = c
+        try:
+            (models_dir() / "device.json").write_text(json.dumps(c), "utf-8")
+        except OSError:
+            pass
+    return _choice["device"]
+
+
+def tuned(name: str, variant: str) -> str:
+    """Name under which a leaner version of a model runs, or ``name`` if it cannot be made."""
+    full = f"{name}@{variant}"
+    if full in _sessions:
+        return full
+    if full in _untunable or not (models_dir() / name).is_file():
+        return name
+    try:
+        with _lock:
+            tune.build(models_dir() / name, variant)
+        return full
+    except Exception:  # such as a full disk: the original works too
+        _untunable.add(full)
+        return name
+
+
+def _make_session(name: str, device: str):
+    import onnxruntime as ort
+
+    base, _, variant = name.partition("@")
+    path = models_dir() / base
     if not path.is_file():
-        raise RuntimeError(f"Model file is missing: {name}. Use 'Download models' on the start page.")
-    return ort.InferenceSession(str(path), so, providers=providers)
+        raise MissingModel(f"Model file is missing: {base}. Use 'Download models' on the start page.")
+    if variant:
+        path = tune.build(path, variant)
+
+    def options():
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        return so
+
+    gpu = _gpu_provider() if device == "gpu" else None
+    if gpu == "DmlExecutionProvider":
+        so = options()
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        try:
+            # On laptops with two graphics cards the default would be the weaker one.
+            strong = {"performance_preference": "high_performance", "device_filter": "gpu"}
+            s = ort.InferenceSession(str(path), so, providers=[(gpu, strong), "CPUExecutionProvider"])
+            if s.get_providers()[0] == gpu:
+                return s
+        except Exception:
+            pass
+        return ort.InferenceSession(str(path), so, providers=[gpu, "CPUExecutionProvider"])
+    return ort.InferenceSession(str(path), options(), providers=[gpu, "CPUExecutionProvider"] if gpu else ["CPUExecutionProvider"])
+
+
+class MissingModel(RuntimeError):
+    pass
 
 
 def run_model(name: str, feeds: dict) -> list[np.ndarray]:
@@ -140,24 +265,32 @@ def run_model(name: str, feeds: dict) -> list[np.ndarray]:
         s = _sessions.get(name)
         if s is None:
             try:
-                s = _make_session(name, _force_cpu)
-            except RuntimeError:
+                s = _make_session(name, _device())
+            except MissingModel:
                 raise
             except Exception:
-                s = _make_session(name, True)
+                s = _make_session(name, "cpu")
             _sessions[name] = s
         try:
             return s.run(None, feeds)
         except Exception:
             if s.get_providers()[0] == "CPUExecutionProvider":
                 raise
-            s = _sessions[name] = _make_session(name, True)
+            s = _sessions[name] = _make_session(name, "cpu")
             return s.run(None, feeds)
 
 
-def release_models():
+def make_room(keep=()):
+    """On computers with little memory, drop the networks that the coming stage does not use."""
+    if total_memory() < 12 << 30:
+        release_models(keep)
+
+
+def release_models(keep=()):
+    """Free the memory of all networks except those whose file name starts with one of ``keep``."""
     with _lock:
-        _sessions.clear()
+        for n in [n for n in _sessions if not n.startswith(tuple(keep) or ("\0",))]:
+            del _sessions[n]
 
 
 # ---------------------------------------------------------------------------
@@ -165,10 +298,20 @@ def detect_people(img: np.ndarray, threshold=0.35) -> np.ndarray:
     """Return an (N, 5) array of ``x0, y0, x1, y1, score``."""
     h, w = img.shape[:2]
     s = 640 / max(h, w)
+    size = (640, 640)
+    if h * s <= 384:
+        size = (640, 384)
+    elif w * s <= 384:
+        size = (384, 640)
+    model = "yolox_humanart.onnx"
+    if size != (640, 640):
+        model = tuned(model, f"{size[0]}x{size[1]}")
+        if "@" not in model:
+            size = (640, 640)
     rs = cv2.resize(img, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
-    pad = np.full((640, 640, 3), 114, np.uint8)
+    pad = np.full((size[1], size[0], 3), 114, np.uint8)
     pad[: rs.shape[0], : rs.shape[1]] = rs
-    dets, labels = run_model("yolox_humanart.onnx", {"input": pad.transpose(2, 0, 1)[None].astype(np.float32)})
+    dets, labels = run_model(model, {"input": pad.transpose(2, 0, 1)[None].astype(np.float32)})
     d = dets[0][(labels[0] == 0) & (dets[0][:, 4] >= threshold)].astype(np.float64)
     d[:, :4] /= s
     d[:, [0, 2]] = d[:, [0, 2]].clip(0, w)
@@ -231,11 +374,13 @@ def guessed_joints(k, shape, box) -> np.ndarray:
         # The body leaves the picture at the bottom, yet the feet are supposedly inside: they were invented.
         invented = k[feet, 1].max() < h - 1 - 0.06 * size
         for hip, knee, below in ((11, 13, [15, 17, 18, 19]), (12, 14, [16, 20, 21, 22])):
-            # A whole leg squeezed in above the edge; clearly seen joints (someone sitting) are left alone.
-            squeezed = np.linalg.norm(k[below[0], :2] - k[hip, :2]) < 0.9 * torso and k[below[0], 3] < 0.65
-            if invented or squeezed or out[knee]:
+            # A whole leg squeezed in above the edge.
+            squeezed = np.linalg.norm(k[below[0], :2] - k[hip, :2]) < 0.9 * torso
+            # Clearly seen joints are left alone: someone may sit, or something else may reach the edge.
+            doubtful = (invented or squeezed) and k[below[0], 3] < 0.65
+            if doubtful or out[knee]:
                 out[below] = True
-            if (invented or squeezed) and np.linalg.norm(k[knee, :2] - k[hip, :2]) < 0.6 * torso and k[knee, 3] < 0.65:
+            if doubtful and np.linalg.norm(k[knee, :2] - k[hip, :2]) < 0.6 * torso and k[knee, 3] < 0.65:
                 out[knee] = True
     return out
 
@@ -248,8 +393,15 @@ def estimate_pose(img: np.ndarray, box) -> np.ndarray:
     m, s = _crop_transform(box)
     if s > 1.6:  # avoid aliasing when shrinking a large figure
         k = int(s) | 1
-        img = cv2.GaussianBlur(img, (k, k), 0)
-    crop = cv2.warpAffine(img, m, (POSE_W, POSE_H), flags=cv2.INTER_LINEAR)
+        # Only the part that ends up in the crop, plus what the blur reaches.
+        x0, y0 = (max(int(-m[i, 2] * s) - 2 * k, 0) for i in (0, 1))
+        x1, y1 = (int((n - m[i, 2]) * s) + 2 * k + 2 for i, n in ((0, POSE_W), (1, POSE_H)))
+        part = cv2.GaussianBlur(img[y0:y1, x0:x1], (k, k), 0)
+        shift = m.copy()
+        shift[:, 2] += np.array([x0, y0]) / s
+        crop = cv2.warpAffine(part, shift, (POSE_W, POSE_H), flags=cv2.INTER_LINEAR)
+    else:
+        crop = cv2.warpAffine(img, m, (POSE_W, POSE_H), flags=cv2.INTER_LINEAR)
     x = ((crop[:, :, ::-1].astype(np.float32) / 255 - IMAGENET_MEAN) / IMAGENET_STD).transpose(2, 0, 1)[None]
     sx, sy, sz = run_model("rtmw3d_x.onnx", {"input": x})
     sx, sy, sz = sx[0], sy[0], sz[0]

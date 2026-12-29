@@ -6,8 +6,8 @@ a = Analysis(
     [str(root / "packaging" / "launch.py")],
     pathex=[str(root)],
     datas=[(str(root / "newmotion" / "ui" / "*.png"), "newmotion/ui"), (str(root / "THIRD_PARTY.md"), ".")],
-    hiddenimports=["newmotion.selftest", "newmotion.pipeline.scan", "newmotion.pipeline.calibrate", "newmotion.pipeline.scene", "newmotion.pipeline.track", "glcontext"],
-    excludes=["tkinter", "matplotlib", "PIL", "IPython", "pytest", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtNetwork"],
+    hiddenimports=["newmotion.selftest", "newmotion.pipeline.scan", "newmotion.pipeline.calibrate", "newmotion.pipeline.scene", "newmotion.pipeline.track", "glcontext", "onnx", "google._upb._message"],
+    excludes=["tkinter", "matplotlib", "PIL", "IPython", "pytest", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtNetwork", "onnx.backend", "onnx.reference"],
 )
 # Unused Qt parts that the hooks pull in.
 drop = ("Qt6Quick", "Qt6Qml", "Qt6Pdf", "Qt6VirtualKeyboard", "translations")

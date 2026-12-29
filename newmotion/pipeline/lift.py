@@ -34,12 +34,13 @@ def _to_network(k, width, height):
 
 def _run(x):
     n = len(x)
-    if n < CLIP:
+    model = models.tuned("motionbert.onnx", "any") if n < CLIP else "motionbert.onnx"
+    if n < CLIP and "@" not in model:
         x = np.concatenate([x, np.repeat(x[-1:], CLIP - n, 0)])
     f = x[:, _FLIP].copy()
     f[..., 0] *= -1
-    a = models.run_model("motionbert.onnx", {"input": x[None].astype(np.float32)})[0][0]
-    b = models.run_model("motionbert.onnx", {"input": f[None].astype(np.float32)})[0][0][:, _FLIP]
+    a = models.run_model(model, {"input": x[None].astype(np.float32)})[0][0]
+    b = models.run_model(model, {"input": f[None].astype(np.float32)})[0][0][:, _FLIP]
     return (a + b)[:n, :, 2] / 2
 
 

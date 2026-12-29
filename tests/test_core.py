@@ -162,3 +162,49 @@ def evaluate(path):
         r = chan.get((n.id, "Lcl Rotation"))
         local[:, k] = n.local(chan.get((n.id, "Lcl Translation")), rot.from_euler(r, n.order) if r is not None else None)
     return c.locals_to_globals(local)[..., :3, 3] * 0.01
+
+
+def test_adapted_networks_keep_their_results(tmp_path):
+    """The rewrite for shorter clips, on a tiny network laid out like the real one."""
+    onnx = pytest.importorskip("onnx")
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+    from newmotion.core import tune
+
+    table = np.random.default_rng(0).normal(size=(1, 243, 1, 512)).astype("f4")
+    nodes = [
+        helper.make_node("Constant", [], ["shape"], value=numpy_helper.from_array(np.array([-1, 243, 17, 512]), "shape")),
+        helper.make_node("Reshape", ["input", "shape"], ["x"]),
+        helper.make_node("Add", ["x", "table"], ["output"]),
+    ]
+    io = [helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 243, 17, 512]) for n in ("input", "output")]
+    m = helper.make_model(helper.make_graph(nodes, "g", io[:1], io[1:], [numpy_helper.from_array(table, "table")]), opset_imports=[helper.make_opsetid("", 17)])
+    m.ir_version = 9
+    src = tmp_path / "net.onnx"
+    onnx.save(m, str(src))
+    path = tune.build(src, "any")
+    assert path == tune.build(src, "any") and [p.name for p in tmp_path.glob("*.tmp")] == []
+    s = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    for t in (5, 243):
+        x = np.ones((1, t, 17, 512), "f4")
+        assert np.array_equal(s.run(None, {"input": x})[0], x + table[:, :t])
+
+
+def test_faster_device_is_chosen_and_remembered(monkeypatch, tmp_path):
+    from newmotion.core import models
+
+    (tmp_path / models._BENCH).write_bytes(b"")
+    monkeypatch.setattr(models, "models_dir", lambda: tmp_path)
+    monkeypatch.setattr(models, "_gpu_provider", lambda: "DmlExecutionProvider")
+    monkeypatch.setattr(models, "_force", None)
+    monkeypatch.setattr(models, "_choice", None)
+    monkeypatch.setattr(models, "_make_session", lambda name, device: device)
+    timed = []
+    monkeypatch.setattr(models, "_time_model", lambda s: timed.append(s) or {"gpu": 900.0, "cpu": 300.0}[s])
+    assert models._device() == "cpu" and timed == ["gpu", "cpu"]
+    monkeypatch.setattr(models, "_choice", None)
+    assert models._device() == "cpu" and len(timed) == 2  # remembered on disk
+    monkeypatch.setattr(models, "_hardware_key", lambda: "another computer")
+    monkeypatch.setattr(models, "_choice", None)
+    monkeypatch.setattr(models, "_time_model", lambda s: 20.0)
+    assert models._device() == "gpu"

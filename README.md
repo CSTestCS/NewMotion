@@ -4,6 +4,8 @@ A Windows application that turns video footage of a character into a Mixamo-comp
 
 Everything runs on your own computer. Neural networks (about 1 GB) are downloaded the first time they are needed.
 A DirectX 12 graphics card is used when there is one; without it everything still works, but much more slowly.
+On first use NewMotion times the graphics card against the processor and keeps the faster one, since weak integrated
+graphics can lose. Set the environment variable `NEWMOTION_CPU=1` or `NEWMOTION_GPU=1` to decide yourself.
 
 ## Install
 

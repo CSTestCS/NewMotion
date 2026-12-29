@@ -98,8 +98,8 @@ def track_features(video, a, b, mask: PeopleMask, progress, max_points=700) -> T
     lk = dict(winSize=(21, 21), maxLevel=4, criteria=(3, 30, 0.01))
     fr, pt, uv = [], [], []
     prev, pts, ids, nxt = None, np.zeros((0, 2), np.float32), np.zeros(0, int), 0
-    for i in range(a, b):
-        gray = cv2.cvtColor(cv2.resize(video[i], size, interpolation=cv2.INTER_AREA) if s < 1 else video[i], cv2.COLOR_BGR2GRAY)
+    for i, img in video.ahead(range(a, b)):
+        gray = cv2.cvtColor(cv2.resize(img, size, interpolation=cv2.INTER_AREA) if s < 1 else img, cv2.COLOR_BGR2GRAY)
         m = mask(i, gray.shape, s)
         if prev is not None and len(pts):
             q, st, _ = cv2.calcOpticalFlowPyrLK(prev, gray, pts[:, None], None, **lk)
@@ -618,6 +618,7 @@ def _scale_votes(project: Project, shot: ShotSolve, mask: PeopleMask, rigs):
 # -- everything ------------------------------------------------------------------------------------------------
 def solve_scene(project: Project, video, progress: Progress | None = None) -> Scene:
     progress = progress or Progress()
+    models.make_room(keep=("da3",))
     mask = PeopleMask(project)
     shots: list[ShotSolve] = []
     total = sum(b - a for a, b in project.shots)
@@ -628,6 +629,7 @@ def solve_scene(project: Project, video, progress: Progress | None = None) -> Sc
         shots.append(solve_shot(video, a, b, mask, sub))
         done += b - a
 
+    models.make_room()
     progress(0.88, "Recognising shared locations")
     s = min(1.0, WORK / max(video.width, video.height))
     sift = cv2.SIFT_create(2500, contrastThreshold=0.02)

@@ -6,6 +6,7 @@ variable-frame-rate files or streams with B-frames.
 """
 from __future__ import annotations
 
+import queue
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
@@ -14,6 +15,8 @@ from pathlib import Path
 import av
 import cv2
 import numpy as np
+
+from .jobs import total_memory
 
 
 class VideoError(RuntimeError):
@@ -30,7 +33,8 @@ def _rotation_of(frame) -> int:
 class VideoReader:
     """Random and sequential access to the frames of a video as BGR uint8 arrays."""
 
-    def __init__(self, path, cache_bytes: int = 384 * 1024 * 1024):
+    def __init__(self, path, cache_bytes: int | None = None):
+        cache_bytes = cache_bytes or int(min(384 << 20, max(96 << 20, total_memory() / 24)))
         self.path = str(path)
         if not Path(self.path).is_file():
             raise VideoError(f"Video not found: {self.path}")
@@ -139,6 +143,46 @@ class VideoReader:
                 if back in self._cache:
                     return self._cache[back]
             raise VideoError(f"Frame {index} could not be decoded.")
+
+    def ahead(self, frames, depth=3):
+        """Yield ``(index, frame)`` for increasing ``frames`` while the next ones are decoded in the background."""
+        frames = list(frames)
+        depth = int(np.clip((96 << 20) // (self.width * self.height * 3), 1, depth))
+        if len(frames) < 3:
+            for f in frames:
+                yield f, self[f]
+            return
+        q: queue.Queue = queue.Queue(depth)
+        stop = threading.Event()
+
+        def put(x):
+            while not stop.is_set():
+                try:
+                    q.put(x, timeout=0.2)
+                    return
+                except queue.Full:
+                    pass
+
+        def work():
+            try:
+                for f in frames:
+                    if stop.is_set():
+                        return
+                    put((f, self[f]))
+            except Exception as exc:
+                put(exc)
+
+        t = threading.Thread(target=work, daemon=True, name="decode")
+        t.start()
+        try:
+            for _ in frames:
+                x = q.get()
+                if isinstance(x, Exception):
+                    raise x
+                yield x
+        finally:
+            stop.set()
+            t.join()
 
     def _advance_to(self, index):
         last = None

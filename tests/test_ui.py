@@ -152,3 +152,31 @@ def test_reassigning_part_of_an_appearance(window):
     p.merge(1, 0)
     window.pages[1].refresh()
     assert [c.name for c in p.characters] == ["Bo"] and (d.char == 1).all()
+
+
+def test_slow_graphics_draw_fewer_points_only_while_moving(app):
+    from newmotion.ui.viewport import Viewport
+
+    v = Viewport()
+    for _ in range(20):
+        v._pace(200)
+    assert v._detail == pytest.approx(0.03)
+    for _ in range(30):
+        v._pace(5)
+    assert v._detail == 1
+    v._move()
+    assert v._moving
+    QTest.qWait(400)
+    assert not v._moving
+
+
+def test_bone_shapes_skip_bones_without_length(app):
+    from newmotion.ui.viewport import bone_shapes
+
+    P, R = np.random.default_rng(0).normal(size=(sk.N, 3)), np.tile(np.eye(3), (sk.N, 1, 1))
+    tris, cols = bone_shapes(P, R)
+    assert tris.shape == (len(sk.SEGMENTS) * 24, 3) and cols.shape == (len(tris), 4)
+    a, b = sk.SEGMENTS[0]
+    P[b] = P[a]
+    tris, cols = bone_shapes(P, R)
+    assert np.isfinite(tris).all() and np.isfinite(cols).all() and len(tris) < len(sk.SEGMENTS) * 24
