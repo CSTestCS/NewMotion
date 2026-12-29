@@ -142,3 +142,25 @@ def unwrap_euler(e, order=0):
 def slerp(a, b, t):
     """Interpolate rotation matrices; ``t`` broadcasts over the leading axes."""
     return a @ exp(log(np.swapaxes(a, -1, -2) @ b) * np.asarray(t)[..., None])
+
+
+def euler_keys(m, order=0, tolerance=0.5):
+    """Euler angles that also hold *between* the frames: (times in frames, degrees).
+
+    Programs blend the three angles separately.  While a body spins, or a joint nears the pole of its angles, that
+    leaves the real path by many degrees between two frames, so keys are added there until it does not.
+    """
+    t = np.arange(len(m), dtype=float)
+    for _ in range(4):
+        e = unwrap_euler(to_euler(m, order), order)
+        if len(m) < 2:
+            break
+        half = slerp(m[:-1], m[1:], np.full(len(m) - 1, 0.5))
+        off = np.swapaxes(from_euler((e[1:] + e[:-1]) / 2, order), -1, -2) @ half
+        bad = np.flatnonzero(np.degrees(np.linalg.norm(log(off), axis=-1)) > tolerance)
+        if not len(bad):
+            break
+        m = np.insert(m, bad + 1, half[bad], axis=0)
+        t = np.insert(t, bad + 1, (t[bad] + t[bad + 1]) / 2)
+        e = unwrap_euler(to_euler(m, order), order)
+    return t, e

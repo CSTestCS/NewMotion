@@ -12,7 +12,7 @@ of the same bone and its neighbours still determine it.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -24,7 +24,8 @@ from ..core.camera import Cameras, relative_depth_term, reprojection_term, robus
 from ..core.jobs import Progress, total_memory
 from ..core.project import Motion, Project
 from ..core.solver import PointSet, Pose
-from .calibrate import FLIP, estimate_pose_tta, fit_fingers, initial_pose, metres_per_pixel
+from .calibrate import FLIP, MIRRORED, estimate_pose_tta, fit_fingers, initial_pose, metres_per_pixel
+from . import facing
 from .lift import lift
 
 WINDOW, OVERLAP = 260, 30
@@ -468,6 +469,8 @@ class Fit:
         self.flow: Flow | None = None
         self.bones = [(5, 7), (7, 9), (6, 8), (8, 10), (11, 13), (13, 15), (12, 14), (14, 16), (5, 6), (11, 12), (5, 11), (6, 12)]
         self.pre = 0
+        self.turning = None  # (T,) facing angle about the vertical
+        self.swing = None
 
     def build(self, n, ps, g, p, jac):
         pos, j = jac(self.obs)
@@ -495,7 +498,7 @@ class Fit:
         sp, sj = jac(self.smooth_pts)
         k = self.fps**2 * self.opt.smoothing
         if len(sp) > 2:
-            n.smooth(sj, sp, np.tile((k / self.accel) ** 2, (len(sp) - 2, 1)), 2)
+            n.smooth(sj, sp, np.tile((k / self.accel) ** 2, (len(sp) - 2, 1)), 2, self.swing)
 
         if self.contact is not None and len(sp) > 1:
             cp, cj = jac(self.soles)
@@ -530,8 +533,26 @@ class Fit:
             _, z = self.cams.project(p[:, :1])
             self.mpp = np.maximum(z[:, 0], 0.2) / self.cams.f
         self.pre += 1
+        self.swing = self._swing(pose)
         pose, cost = solver.minimise(pose, self.offs, sk.BODY, self.build, iterations=iterations, tol=tol)
         return pose
+
+    def _swing(self, pose):
+        """The acceleration that comes from turning on the spot, which is not to be smoothed away."""
+        if self.turning is None or len(pose.root) < 3:
+            return None
+        g, p = pose.fk(self.offs)
+        arm = self.smooth_pts.positions(g, p) - p[:, :1]
+        c, s = np.cos(self.turning), np.sin(self.turning)
+
+        def turned(k):  # the arms of the middle frames, turned along by k frames
+            i = slice(1, len(c) - 1)
+            j = slice(1 + k, len(c) - 1 + k)
+            cc, ss = (c[j] * c[i] + s[j] * s[i])[:, None], (s[j] * c[i] - c[j] * s[i])[:, None]
+            x, y, z = np.moveaxis(arm[i], 2, 0)
+            return np.stack([cc * x + ss * z, y, -ss * x + cc * z], 2)
+
+        return turned(-1) - 2 * arm[1:-1] + turned(1)
 
     def find_contacts(self, pose):
         g, p = pose.fk(self.offs)
@@ -587,6 +608,18 @@ def fit_appearance(project, video, ev: Evidence, prop, cams, opt: Options, progr
     idx = np.flatnonzero(ev.seen)
     centre = cams.c
     progress(0.0, "Estimating starting pose")
+    k = ev.kps[idx]
+    for attempt in range(3):
+        mpp = metres_per_pixel(k, prop)
+        course, rel, mixed = facing.find(k, ev.seen[idx], mpp, prop, cams[idx], project.fps)
+        if attempt == 2 or not mixed.any():
+            break
+        # Depth is read from the way the limbs move, so it has to be read again once they are told apart.
+        k[mixed] = k[mixed][:, MIRRORED]
+        k = lift(k, ev.a + idx, project.fps, project.width, project.height)
+    ev = replace(ev, kps=ev.kps.copy())
+    ev.kps[idx] = facing.align_depth(k, rel, mpp, prop)
+    course = np.interp(np.arange(n), idx, course)
     view = initial_pose(ev.kps[idx], cams.f[idx], centre, prop)
     start = Pose.rest(n)
     w = to_world_pose(view, cams[idx])
@@ -602,6 +635,7 @@ def fit_appearance(project, video, ev: Evidence, prop, cams, opt: Options, progr
         sub(0.05, "Solving body motion")
         e = Evidence(ev.a + a, ev.kps[a:b], ev.seen[a:b], ev.outline[a:b], size[a:b])
         fit = Fit(prop, cams[slice(a, b)], e.kps, e.size, project.fps, opt)
+        fit.turning = course[a:b]
         pose = fit.run(start.slice(a, b), 18, 1e-3)
         sub(0.35, "Solving body motion")
         for _ in range(2 if opt.markers else 1):

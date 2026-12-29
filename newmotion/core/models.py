@@ -386,6 +386,25 @@ def guessed_joints(k, shape, box) -> np.ndarray:
     return out
 
 
+def _exposed(crop, m, box):
+    """Stretch the contrast of a dark or flat picture; others stay as they are.
+
+    In the dark the network takes nearly every back for a front.
+    """
+    x0, x1 = (int(np.clip(m[0, 0] * v + m[0, 2], 0, POSE_W)) for v in (box[0], box[2]))
+    y0, y1 = (int(np.clip(m[1, 1] * v + m[1, 2], 0, POSE_H)) for v in (box[1], box[3]))
+    part = crop[y0:y1:2, x0:x1:2]
+    if part.size < 300:
+        return crop
+    lo, hi = np.percentile(part.min(2), 1), np.percentile(part.max(2), 98)
+    gain = 227 / max(hi - lo, 30.0)
+    u = float(np.clip((gain - 1.25) / 0.35, 0, 1))
+    if u == 0:
+        return crop
+    gain, shift = 1 + u * (gain - 1), u * (8 - gain * lo)
+    return cv2.convertScaleAbs(np.maximum(crop.astype(np.float32) * gain + shift, 0))
+
+
 def estimate_pose(img: np.ndarray, box) -> np.ndarray:
     """Whole-body pose: (133, 4) of ``x``, ``y``, ``z`` in pixels and ``score``.
 
@@ -403,6 +422,7 @@ def estimate_pose(img: np.ndarray, box) -> np.ndarray:
         crop = cv2.warpAffine(part, shift, (POSE_W, POSE_H), flags=cv2.INTER_LINEAR)
     else:
         crop = cv2.warpAffine(img, m, (POSE_W, POSE_H), flags=cv2.INTER_LINEAR)
+    crop = _exposed(crop, m, box)
     x = ((crop[:, :, ::-1].astype(np.float32) / 255 - IMAGENET_MEAN) / IMAGENET_STD).transpose(2, 0, 1)[None]
     sx, sy, sz = run_model("rtmw3d_x.onnx", {"input": x})
     sx, sy, sz = sx[0], sy[0], sz[0]

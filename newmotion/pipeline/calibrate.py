@@ -350,13 +350,13 @@ def _lift_stills(project, picks, stills):
     return out
 
 
-_FLIP_KP = np.arange(133)
-_FLIP_KP[[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]] = [2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]
-_FLIP_KP[17:23] = [20, 21, 22, 17, 18, 19]
-_FLIP_KP[91:112], _FLIP_KP[112:133] = np.arange(112, 133), np.arange(91, 112)
-_FLIP_KP[23:40] = np.arange(39, 22, -1)
-_FLIP_KP[40:50] = np.arange(49, 39, -1)
-_FLIP_KP[50:91] = np.arange(50, 91)  # inner face points are not used by the solver
+MIRRORED = np.arange(133)
+MIRRORED[[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]] = [2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]
+MIRRORED[17:23] = [20, 21, 22, 17, 18, 19]
+MIRRORED[91:112], MIRRORED[112:133] = np.arange(112, 133), np.arange(91, 112)
+MIRRORED[23:40] = np.arange(39, 22, -1)
+MIRRORED[40:50] = np.arange(49, 39, -1)
+MIRRORED[50:91] = np.arange(50, 91)  # inner face points are not used by the solver
 
 
 def estimate_pose_tta(img, box):
@@ -365,8 +365,20 @@ def estimate_pose_tta(img, box):
     a = models.estimate_pose(img, box)
     b = models.estimate_pose(np.ascontiguousarray(img[:, ::-1]), (w - 1 - box[2], box[1], w - 1 - box[0], box[3]))
     b[:, 0] = w - 1 - b[:, 0]
-    b = b[_FLIP_KP]
+    b = b[MIRRORED]
     size = max(box[2] - box[0], box[3] - box[1])
+    # One may see the front and the other the back.  Mixing the two would tie the limbs into a knot, so one has to
+    # give way; the course of the whole clip decides later whether that was right.
+    trunk = [5, 6, 11, 12]
+    w = np.minimum(a[trunk, 3], b[trunk, 3])
+    apart = lambda x: float((w * np.linalg.norm(a[trunk, :2] - x[trunk, :2], axis=1)).sum())  # noqa: E731
+    turned = b[MIRRORED]
+    if apart(turned) < 0.5 * apart(b) and apart(b) > 0.03 * size * w.sum():
+        if b[5:17, 3].sum() > a[5:17, 3].sum():
+            a, b = b, a[MIRRORED]
+        else:
+            b = turned
+        b[:, 2] = a[:, 2]
     gap = np.linalg.norm(a[:, :2] - b[:, :2], axis=1) / max(size, 1)
     out = a.copy()
     wa, wb = a[:, 3:] ** 2 + 1e-6, b[:, 3:] ** 2 + 1e-6
@@ -481,7 +493,7 @@ def _keypoint_offsets(views, pose, prop, cams):
     # Keep the two sides mirror images of each other.
     where = {(int(i)): n for n, i in enumerate(sk.KP_ID)}
     for m, k in enumerate(sk.KP_ID):
-        q = where.get(int(_FLIP_KP[k]))
+        q = where.get(int(MIRRORED[k]))
         if k < 23 and q is not None and q > m:
             avg = (out[m] + out[q] * [-1, 1, 1]) / 2
             out[m], out[q] = avg, avg * [-1, 1, 1]

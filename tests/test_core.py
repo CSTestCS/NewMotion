@@ -208,3 +208,21 @@ def test_faster_device_is_chosen_and_remembered(monkeypatch, tmp_path):
     monkeypatch.setattr(models, "_choice", None)
     monkeypatch.setattr(models, "_time_model", lambda s: 20.0)
     assert models._device() == "gpu"
+
+
+def test_exported_angles_hold_between_frames():
+    """A spinning, slightly leaning body must not swing off its path between two keys."""
+    t = np.arange(40)
+    yaw = rot.exp(np.stack([0 * t, np.radians(30.0 * t), 0 * t], 1))
+    m = yaw @ rot.exp(np.array([0.12, 0.0, 0.2]))
+    for order in (0, 1, 4):
+        at, e = rot.euler_keys(m, order)
+        assert set(t) <= set(at) and (np.diff(at) > 0).all()
+        fine = np.linspace(0, 39, 39 * 8 + 1)
+        got = rot.from_euler(np.stack([np.interp(fine, at, c) for c in e.T], 1), order)
+        i = np.minimum(fine.astype(int), 38)
+        true = rot.slerp(m[i], m[i + 1], fine - i)
+        off = np.degrees(np.linalg.norm(rot.log(np.swapaxes(got, 1, 2) @ true), axis=1))
+        assert off.max() < 1.5
+    still = np.tile(np.eye(3), (10, 1, 1))
+    assert len(rot.euler_keys(still)[0]) == 10  # nothing extra where it is not needed

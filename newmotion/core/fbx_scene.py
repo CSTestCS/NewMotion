@@ -445,8 +445,8 @@ class FbxCharacter:
                     drop.add(o.value(0))
         objects.children = [self._posed(o, raw, hips_t) if o.name == "Model" else o for o in objects.children if o.value(0) not in drop]
         con.children = [c for c in con.children if c.value(1) not in drop and c.value(2) not in drop]
-        channels = [(self.nodes[k].id, "R", rot.unwrap_euler(rot.to_euler(r, self.nodes[k].order), self.nodes[k].order)) for k, r in raw.items()]
-        channels.append((self.nodes[self.map["Hips"]].id, "T", hips_t))
+        channels = [(self.nodes[k].id, "R", *rot.euler_keys(r, self.nodes[k].order)) for k, r in raw.items()]
+        channels.append((self.nodes[self.map["Hips"]].id, "T", np.arange(len(hips_t)), hips_t))
         add_animation(doc, channels, fps, take)
         fbx.save(doc, path)
 
@@ -465,7 +465,7 @@ class FbxCharacter:
 
 # -- animation records ------------------------------------------------------------------------
 def add_animation(doc: Node, channels, fps: float, take: str):
-    """Append one take.  ``channels``: (model id, 'T'|'R', (frames, 3) values)."""
+    """Append one take.  ``channels``: (model id, 'T'|'R', key times in frames, (keys, 3) values)."""
     objects, con = doc.find("Objects"), doc.find("Connections")
     used = {o.value(0) for o in objects.children if o.props}
     counter = [max([i for i in used if isinstance(i, int)] + [1_000_000]) + 1000]
@@ -474,9 +474,7 @@ def add_animation(doc: Node, channels, fps: float, take: str):
         counter[0] += 1
         return counter[0]
 
-    frames = len(channels[0][2])
-    times = np.round(np.arange(frames) * (KTIME / fps)).astype(np.int64)
-    stop = int(times[-1]) if frames else 0
+    stop = int(round(float(channels[0][2][-1]) * (KTIME / fps)))
     stack, layer = new_id(), new_id()
     s = objects.add("AnimationStack", L(stack), f"{take}\x00\x01AnimStack", "")
     for key, v in (("LocalStart", 0), ("LocalStop", stop), ("ReferenceStart", 0), ("ReferenceStop", stop)):
@@ -485,7 +483,8 @@ def add_animation(doc: Node, channels, fps: float, take: str):
     con.add("C", "OO", L(stack), L(0))
     con.add("C", "OO", L(layer), L(stack))
     n_curves = 0
-    for model, kind, values in channels:
+    for model, kind, at, values in channels:
+        times = np.round(np.asarray(at) * (KTIME / fps)).astype("<i8")
         prop = "Lcl Translation" if kind == "T" else "Lcl Rotation"
         cn = new_id()
         node = objects.add("AnimationCurveNode", L(cn), f"{kind}\x00\x01AnimCurveNode", "")
@@ -499,11 +498,11 @@ def add_animation(doc: Node, channels, fps: float, take: str):
             c = objects.add("AnimationCurve", L(cid), "\x00\x01AnimCurve", "")
             c.add("Default", float(values[0, a]))
             c.add("KeyVer", 4008)
-            c.add("KeyTime", times.astype("<i8"))
+            c.add("KeyTime", times)
             c.add("KeyValueFloat", np.asarray(values[:, a], "<f4"))
-            c.add("KeyAttrFlags", np.array([0x4], "<i4"))  # linear between per-frame keys
+            c.add("KeyAttrFlags", np.array([0x4], "<i4"))  # linear between keys
             c.add("KeyAttrDataFloat", np.zeros(4, "<f4"))
-            c.add("KeyAttrRefCount", np.array([frames], "<i4"))
+            c.add("KeyAttrRefCount", np.array([len(times)], "<i4"))
             con.add("C", "OP", L(cid), L(cn), f"d|{axis}")
 
     defs = doc.find("Definitions")
