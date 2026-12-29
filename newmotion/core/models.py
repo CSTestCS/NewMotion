@@ -1,0 +1,361 @@
+"""Neural network wrappers.
+
+Every network is a plain ONNX file executed by ONNX Runtime, using DirectML on
+Windows (any DirectX 12 GPU) and falling back to the CPU.  All of the weights
+used here are published under permissive licences (Apache-2.0 or MIT).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .jobs import Progress
+from .model_manifest import MANIFEST, ModelFile
+
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], np.float32)
+
+
+def models_dir() -> Path:
+    env = os.environ.get("NEWMOTION_MODELS")
+    if env:
+        return Path(env)
+    # A "models" folder beside the executable makes a fully offline install possible.
+    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]
+    if (base / "models").is_dir():
+        return base / "models"
+    root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.local/share")
+    return Path(root) / "NewMotion" / "models"
+
+
+def missing_models() -> list[ModelFile]:
+    d = models_dir()
+    return [m for m in MANIFEST if not (d / m.name).is_file() or (d / m.name).stat().st_size != m.size]
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_models(progress: Progress | None = None):
+    """Fetch whatever is missing, resuming partial downloads and verifying each digest."""
+    progress = progress or Progress()
+    todo = missing_models()
+    total = sum(m.size for m in todo) or 1
+    done = 0
+    for m in todo:
+        dest = models_dir() / m.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        for attempt in range(3):
+            have = part.stat().st_size if part.exists() else 0
+            req = urllib.request.Request(m.url, headers={"User-Agent": "NewMotion"})
+            if have:
+                req.add_header("Range", f"bytes={have}-")
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    if have and r.status != 206:
+                        have = 0
+                    with open(part, "ab" if have else "wb") as f:
+                        while chunk := r.read(1 << 18):
+                            f.write(chunk)
+                            have += len(chunk)
+                            progress(min(done + have, total) / total, f"Downloading {m.label} model")
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416:  # already complete
+                    break
+                if attempt == 2:
+                    raise RuntimeError(f"Could not download {m.label}: {exc}") from exc
+            except OSError as exc:
+                if attempt == 2:
+                    raise RuntimeError(f"Could not download {m.label}: {exc}") from exc
+        if m.member:
+            import zipfile
+
+            tmp = dest.with_name(dest.name + ".tmp")
+            with zipfile.ZipFile(part) as z, z.open(m.member) as src, open(tmp, "wb") as out:
+                while chunk := src.read(1 << 20):
+                    out.write(chunk)
+            part.unlink()
+            part = tmp
+        if _sha256(part) != m.sha256:
+            part.unlink()
+            raise RuntimeError(f"The {m.label} model was corrupted in transit. Please try the download again.")
+        os.replace(part, dest)
+        done += m.size
+    progress(1.0, "Models ready")
+
+
+# ---------------------------------------------------------------------------
+_sessions: dict[str, object] = {}
+_lock = threading.Lock()
+_force_cpu = os.environ.get("NEWMOTION_CPU") == "1"
+
+
+def device_name() -> str:
+    import onnxruntime as ort
+
+    if _force_cpu:
+        return "CPU"
+    p = ort.get_available_providers()
+    return "GPU (DirectML)" if "DmlExecutionProvider" in p else "GPU (CUDA)" if "CUDAExecutionProvider" in p else "CPU"
+
+
+def _make_session(name: str, cpu: bool):
+    import onnxruntime as ort
+
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    providers = ["CPUExecutionProvider"]
+    if not cpu:
+        avail = ort.get_available_providers()
+        if "DmlExecutionProvider" in avail:
+            so.enable_mem_pattern = False
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            providers.insert(0, "DmlExecutionProvider")
+        elif "CUDAExecutionProvider" in avail:
+            providers.insert(0, "CUDAExecutionProvider")
+    path = models_dir() / name
+    if not path.is_file():
+        raise RuntimeError(f"Model file is missing: {name}. Use 'Download models' on the start page.")
+    return ort.InferenceSession(str(path), so, providers=providers)
+
+
+def run_model(name: str, feeds: dict) -> list[np.ndarray]:
+    """Run a model, permanently moving it to the CPU if the GPU driver rejects it."""
+    with _lock:
+        s = _sessions.get(name)
+        if s is None:
+            try:
+                s = _make_session(name, _force_cpu)
+            except RuntimeError:
+                raise
+            except Exception:
+                s = _make_session(name, True)
+            _sessions[name] = s
+        try:
+            return s.run(None, feeds)
+        except Exception:
+            if s.get_providers()[0] == "CPUExecutionProvider":
+                raise
+            s = _sessions[name] = _make_session(name, True)
+            return s.run(None, feeds)
+
+
+def release_models():
+    with _lock:
+        _sessions.clear()
+
+
+# ---------------------------------------------------------------------------
+def detect_people(img: np.ndarray, threshold=0.35) -> np.ndarray:
+    """Return an (N, 5) array of ``x0, y0, x1, y1, score``."""
+    h, w = img.shape[:2]
+    s = 640 / max(h, w)
+    rs = cv2.resize(img, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+    pad = np.full((640, 640, 3), 114, np.uint8)
+    pad[: rs.shape[0], : rs.shape[1]] = rs
+    dets, labels = run_model("yolox_humanart.onnx", {"input": pad.transpose(2, 0, 1)[None].astype(np.float32)})
+    d = dets[0][(labels[0] == 0) & (dets[0][:, 4] >= threshold)].astype(np.float64)
+    d[:, :4] /= s
+    d[:, [0, 2]] = d[:, [0, 2]].clip(0, w)
+    d[:, [1, 3]] = d[:, [1, 3]].clip(0, h)
+    d = d[(d[:, 2] - d[:, 0] > 4) & (d[:, 3] - d[:, 1] > 4)]
+    return _drop_nested(d)
+
+
+def _drop_nested(d: np.ndarray) -> np.ndarray:
+    """Remove weaker boxes that merely cover a part of an already accepted person."""
+    keep = []
+    for i in np.argsort(-d[:, 4]):
+        ok = True
+        for j in keep:
+            iw = min(d[i, 2], d[j, 2]) - max(d[i, 0], d[j, 0])
+            ih = min(d[i, 3], d[j, 3]) - max(d[i, 1], d[j, 1])
+            if iw <= 0 or ih <= 0:
+                continue
+            ai = (d[i, 2] - d[i, 0]) * (d[i, 3] - d[i, 1])
+            aj = (d[j, 2] - d[j, 0]) * (d[j, 3] - d[j, 1])
+            inter = iw * ih
+            if inter / (ai + aj - inter) > 0.6 or (inter / min(ai, aj) > 0.9 and d[i, 4] < 0.6 * d[j, 4]):
+                ok = False
+                break
+        if ok:
+            keep.append(i)
+    return d[keep]
+
+
+POSE_W, POSE_H = 288, 384
+_Z_RANGE = 2.1744869
+
+
+def _crop_transform(box, pad=1.25):
+    x0, y0, x1, y1 = box[:4]
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    w, h = max(x1 - x0, 1.0), max(y1 - y0, 1.0)
+    if w / h > POSE_W / POSE_H:
+        h = w * POSE_H / POSE_W
+    s = h * pad / POSE_H  # source pixels per crop pixel
+    m = np.array([[1 / s, 0, POSE_W / 2 - cx / s], [0, 1 / s, POSE_H / 2 - cy / s]], np.float64)
+    return m, s
+
+
+def estimate_pose(img: np.ndarray, box) -> np.ndarray:
+    """Whole-body pose: (133, 4) of ``x``, ``y``, ``z`` in pixels and ``score``.
+
+    ``z`` is relative, grows away from the camera, and uses the image scale at the character.
+    """
+    m, s = _crop_transform(box)
+    if s > 1.6:  # avoid aliasing when shrinking a large figure
+        k = int(s) | 1
+        img = cv2.GaussianBlur(img, (k, k), 0)
+    crop = cv2.warpAffine(img, m, (POSE_W, POSE_H), flags=cv2.INTER_LINEAR)
+    x = ((crop[:, :, ::-1].astype(np.float32) / 255 - IMAGENET_MEAN) / IMAGENET_STD).transpose(2, 0, 1)[None]
+    sx, sy, sz = run_model("rtmw3d_x.onnx", {"input": x})
+    sx, sy, sz = sx[0], sy[0], sz[0]
+
+    def peak(a):
+        i = a.argmax(1)
+        v = a[np.arange(len(a)), i]
+        lo, hi = np.maximum(i - 1, 0), np.minimum(i + 1, a.shape[1] - 1)
+        r = np.arange(len(a))
+        l, c, u = a[r, lo], v, a[r, hi]
+        den = l - 2 * c + u
+        off = np.where(np.abs(den) > 1e-9, 0.5 * (l - u) / np.where(np.abs(den) > 1e-9, den, 1), 0).clip(-0.5, 0.5)
+        return i + off, v
+
+    px, vx = peak(sx)
+    py, vy = peak(sy)
+    pz, _ = peak(sz)
+    out = np.empty((sx.shape[0], 4))
+    out[:, 0] = (px / 2 - m[0, 2]) * s
+    out[:, 1] = (py / 2 - m[1, 2]) * s
+    out[:, 2] = (pz / 2 / (POSE_W / 2) - 1) * _Z_RANGE
+    out[:, 3] = np.minimum(vx, vy)
+    # The network's depth is in metres of an average adult; express it at image scale.
+    torso = (out[5, :3] + out[6, :3] - out[11, :3] - out[12, :3]) / 2
+    if out[[5, 6, 11, 12], 3].min() > 0.4 and np.linalg.norm(torso[:2]) > 0.12 * (box[3] - box[1]):
+        mpp = np.sqrt(max(0.5**2 - torso[2] ** 2, 0.3**2)) / np.linalg.norm(torso[:2])
+    else:
+        mpp = 1.7 / max(box[3] - box[1], 1.0)
+    out[:, 2] /= mpp
+    # Joints beyond the edge of the picture are guesses.
+    h, w = img.shape[:2]
+    out[(out[:, 0] < 1) | (out[:, 1] < 1) | (out[:, 0] > w - 2) | (out[:, 1] > h - 2), 3] *= 0.15
+    return out
+
+
+# ---------------------------------------------------------------------------
+class Segmenter:
+    """Promptable instance masks.  The image embedding is computed once per frame (or crop)."""
+
+    SIZE = 1024
+
+    def __init__(self, img: np.ndarray, region=None):
+        h, w = img.shape[:2]
+        if region is None:
+            region = (0, 0, w, h)
+        x0, y0, x1, y1 = (int(round(v)) for v in region)
+        x0, y0 = max(x0, 0), max(y0, 0)
+        x1, y1 = min(max(x1, x0 + 8), w), min(max(y1, y0 + 8), h)
+        self.region, self.shape = (x0, y0, x1, y1), (h, w)
+        crop = cv2.resize(img[y0:y1, x0:x1], (self.SIZE, self.SIZE), interpolation=cv2.INTER_LINEAR)
+        x = ((crop[:, :, ::-1].astype(np.float32) / 255 - IMAGENET_MEAN) / IMAGENET_STD).transpose(2, 0, 1)[None]
+        self.emb = run_model("sam/vision_encoder.onnx", {"pixel_values": x})
+        self.scale = np.array([self.SIZE / (x1 - x0), self.SIZE / (y1 - y0)])
+
+    def mask(self, box=None, positive=(), negative=()) -> np.ndarray:
+        """Return a full-frame boolean mask for the prompted object."""
+        x0, y0, x1, y1 = self.region
+        off = np.array([x0, y0])
+        pts = [(np.asarray(p, float)[:2] - off) * self.scale for p in positive] + [
+            (np.asarray(p, float)[:2] - off) * self.scale for p in negative
+        ]
+        labels = [1] * len(positive) + [0] * len(negative)
+        if not pts:
+            c = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+            pts, labels = [(np.array(c) - off) * self.scale], [-1]
+        boxes = np.zeros((1, 0, 4), np.float32)
+        if box is not None:
+            b = (np.asarray(box[:4], float).reshape(2, 2) - off) * self.scale
+            boxes = b.reshape(1, 1, 4).clip(0, self.SIZE).astype(np.float32)
+        iou, masks, _ = run_model(
+            "sam/prompt_encoder_mask_decoder.onnx",
+            {
+                "input_points": np.asarray(pts, np.float32)[None, None],
+                "input_labels": np.asarray(labels, np.int64)[None, None],
+                "input_boxes": boxes,
+                "image_embeddings.0": self.emb[0],
+                "image_embeddings.1": self.emb[1],
+                "image_embeddings.2": self.emb[2],
+            },
+        )
+        best = masks[0, 0, int(iou[0, 0].argmax())]
+        small = cv2.resize(best, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR) > 0
+        out = np.zeros(self.shape, bool)
+        out[y0:y1, x0:x1] = small
+        return out
+
+
+def estimate_depth(img: np.ndarray, long_side=504):
+    """Relative depth, its confidence, and the predicted focal length in source pixels."""
+    h, w = img.shape[:2]
+    s = long_side / max(h, w)
+    W, H = max(14, round(w * s / 14) * 14), max(14, round(h * s / 14) * 14)
+    x = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+    x = ((x[:, :, ::-1].astype(np.float32) / 255 - IMAGENET_MEAN) / IMAGENET_STD).transpose(2, 0, 1)[None, None]
+    depth, conf, _, K = run_model("da3/model.onnx", {"pixel_values": x})
+    K = K.reshape(3, 3)
+    focal = 0.5 * (K[0, 0] * w / W + K[1, 1] * h / H)
+    return depth.reshape(H, W), conf.reshape(H, W), float(focal)
+
+
+def embed_person(crops: list[np.ndarray]) -> np.ndarray:
+    """L2-normalised re-identification descriptors for person crops."""
+    x = np.stack([cv2.resize(c, (128, 256), interpolation=cv2.INTER_AREA)[:, :, ::-1] for c in crops]).astype(np.float32) / 255
+    x = ((x - IMAGENET_MEAN) / IMAGENET_STD).transpose(0, 3, 1, 2)
+    f = run_model("reid.onnx", {"input": x})[0].reshape(len(crops), -1)
+    return f / np.maximum(np.linalg.norm(f, axis=1, keepdims=True), 1e-9)
+
+
+class FaceEmbedder:
+    """Face descriptor used to link close-ups with wide shots."""
+
+    def __init__(self):
+        d = models_dir()
+        # Read through numpy so that non-ASCII Windows paths work.
+        self.det = cv2.FaceDetectorYN.create(str(d / "yunet.onnx"), "", (320, 320), 0.75, 0.3, 50)
+        self.rec = cv2.FaceRecognizerSF.create(str(d / "sface.onnx"), "")
+
+    def __call__(self, img, box):
+        """Return (embedding, face height in px) for the most prominent face in ``box`` or ``None``."""
+        x0, y0, x1, y1 = (int(v) for v in box[:4])
+        head = img[max(0, y0 - 8) : y0 + max(32, int((y1 - y0) * 0.75)), max(0, x0 - 8) : x1 + 8]
+        if min(head.shape[:2]) < 24:
+            return None
+        s = min(1.0, 480 / max(head.shape[:2]))
+        if s < 1:
+            head = cv2.resize(head, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        head = np.ascontiguousarray(head)
+        self.det.setInputSize((head.shape[1], head.shape[0]))
+        _, faces = self.det.detect(head)
+        if faces is None or not len(faces):
+            return None
+        f = faces[np.argmax(faces[:, 2] * faces[:, 3])]
+        if f[3] < 28:
+            return None
+        emb = self.rec.feature(self.rec.alignCrop(head, f)).reshape(-1)
+        return emb / max(np.linalg.norm(emb), 1e-9), float(f[3] / s)
