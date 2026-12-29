@@ -1011,7 +1011,7 @@ class PreviewPage(Page):
         for key, text in (("mesh", "Model"), ("skeleton", "Skeleton"), ("scan", "Location scan"), ("path", "Camera path"), ("video", "Footage behind film camera")):
             c = QCheckBox(text)
             c.setChecked(True)
-            c.toggled.connect(lambda on, k=key: (self.view.show.__setitem__(k, on), self.view.update()))
+            c.toggled.connect(lambda on, k=key: (self.view.layers.__setitem__(k, on), self.view.update()))
             r.addWidget(c)
         r.addStretch(1)
         r.addWidget(label("Export", "h2"))
@@ -1104,7 +1104,7 @@ class PreviewPage(Page):
         if self.video is None:
             return
         self.timeline.set_frame(f)
-        self.view.set_frame(f, self.video[f] if self.view.film and self.view.show["video"] else None)
+        self.view.set_frame(f, self.video[f] if self.view.film and self.view.layers["video"] else None)
 
     def import_model(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import FBX model", self.app.last_dir(), "FBX model (*.fbx)")

@@ -114,7 +114,7 @@ class Viewport(QOpenGLWidget):
         self.frame = 0
         self.film = False  # look through the tracked camera
         self.follow = True
-        self.show = {"mesh": True, "skeleton": True, "scan": True, "path": True, "video": True, "grid": True}
+        self.layers = {"mesh": True, "skeleton": True, "scan": True, "path": True, "video": True, "grid": True}
         self.yaw, self.pitch, self.dist, self.target = 0.5, 0.18, 4.0, np.array([0, 0.9, 0.0])
         self._dirty_mesh = self._dirty_scan = False
         self._video = None
@@ -288,21 +288,21 @@ class Viewport(QOpenGLWidget):
             self._upload_scan()
         V, P, eye, rect = self.camera()
         vp = (P @ V).T.astype("f4").tobytes()
-        if rect is not None and self.show["video"] and self._video is not None:
+        if rect is not None and self.layers["video"] and self._video is not None:
             self._draw_video(rect)
         self.flat["u_view_proj"].write(vp)
         self.flat["u_size"].value = 0.022 * self.height() * ratio
         film = rect is not None
-        if self.show["grid"] and not (film and self.show["video"]):
+        if self.layers["grid"] and not (film and self.layers["video"]):
             self._grid()
-        if self._scan and self.show["scan"] and not (film and self.show["video"]):
+        if self._scan and self.layers["scan"] and not (film and self.layers["video"]):
             self._scan[0].render(moderngl.POINTS)
-        if self.show["path"] and not film:
+        if self.layers["path"] and not film:
             self._path()
-        if self.show["mesh"] and self.character is not None and self.globals is not None:
+        if self.layers["mesh"] and self.character is not None and self.globals is not None:
             self._mesh(vp, eye)
-        if self.show["skeleton"] and self.bone_pos is not None:
-            self._skeleton(self.character is not None and self.show["mesh"])
+        if self.layers["skeleton"] and self.bone_pos is not None:
+            self._skeleton(self.character is not None and self.layers["mesh"])
 
     def _draw_video(self, rect):
         img = self._video
