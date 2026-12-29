@@ -22,12 +22,19 @@ def run(args) -> int:
         if sys.stdout:
             print(*a, flush=True)
 
+    from newmotion import crashlog
+
+    errors = []
+    crashlog.install(out / "crash.log", errors.append)
     t0 = time.perf_counter()
     try:
         _run(out, args[1:], say)
     except BaseException:
         say("FAILED\n" + traceback.format_exc())
         log.close()
+        return 1
+    if errors:
+        say("FAILED\n" + "\n".join(errors))
         return 1
     say("PASSED")
     log.close()
@@ -164,5 +171,100 @@ def _run(out: Path, args, say):
     settle()
     assert win.project.motions, "project did not reload"
     say("project reloaded")
+    _wrong_identity(app, win, settle, shot, say)
     win.dirty = False
     win.close()
+
+
+def _wrong_identity(app, win, settle, shot, say):
+    """Two people were taken for one: tell them apart with the mouse, in every way the page offers."""
+    from PySide6.QtCore import QPoint, Qt, QTimer
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QInputDialog, QLineEdit
+
+    start = str(Path(win.project.path).with_name("identity.nmproj"))
+    win.project.path = start
+    ids = [c.id for c in win.project.characters]
+    for k in ids[1:]:
+        win.project.merge(ids[0], k)
+    win.project.characters[0].status = "pending"
+    win.project.save()
+
+    def name_it():
+        m = app.activeModalWidget()
+        if isinstance(m, QInputDialog):
+            e = m.findChild(QLineEdit)
+            QTest.keyClicks(e, "Second")
+            QTest.keyClick(e, Qt.Key_Return)
+
+    names = QTimer()
+    names.timeout.connect(name_it)
+    names.start(150)
+
+    def choose(*texts):
+        m = app.activePopupWidget()
+        if m is None:
+            QTimer.singleShot(50, lambda: choose(*texts))
+            return
+        for t in texts[:-1]:
+            a = next(a for a in m.actions() if a.text() == t)
+            QTest.mouseMove(m, m.actionGeometry(a).center())
+            m.setActiveAction(a)
+            QTest.keyClick(m, Qt.Key_Right)
+            app.processEvents()
+            m = a.menu()
+        a = next(a for a in m.actions() if a.text() == texts[-1])
+        QTest.mouseClick(m, Qt.LeftButton, Qt.NoModifier, m.actionGeometry(a).center())
+
+    for way in ("This whole appearance is…", "From here on it is…", "Only this frame is…", "drawn"):
+        win.dirty = False
+        win.open_project(start)
+        settle()
+        win.go(1)
+        settle()
+        page, d = win.pages[1], win.project.detections
+        page.transport.seek(int(np_median(d.frame)))
+        settle()
+        cid = win.project.characters[0].id
+        page.select(cid, seek=False)
+        box = page._boxes()[-1][1]
+        r = page.view.frame_rect()
+        s = r.width() / win.project.width
+        pos = lambda x, y: QPoint(int(r.x() + x * s), int(r.y() + y * s))  # noqa: E731
+        if way == "drawn":
+            QTest.mouseClick(page.add_button, Qt.LeftButton)
+            QTest.mousePress(page.view, Qt.LeftButton, Qt.NoModifier, pos(box[0] + 2, box[1] + 2))
+            QTest.mouseMove(page.view, pos((box[0] + box[2]) / 2, (box[1] + box[3]) / 2))
+            settle()
+            QTimer.singleShot(100, lambda: choose("New character…"))
+            QTest.mouseRelease(page.view, Qt.LeftButton, Qt.NoModifier, pos(box[2] - 2, box[3] - 2))
+        else:
+            QTimer.singleShot(100, lambda: choose(way, "New character…"))
+            QTest.mouseClick(page.view, Qt.LeftButton, Qt.NoModifier, pos((box[0] + box[2]) / 2, (box[1] + box[3]) / 2))
+        settle()
+        say("identity,", way, [(c.name, int((d.char == c.id).sum())) for c in win.project.characters])
+        assert "Second" in [c.name for c in win.project.characters]
+        shot("6_identity")
+        page.confirm_all()
+        page.finish()
+        settle()
+        rig = win.pages[2]
+        for i in range(rig.choice.count()):
+            rig.choice.setCurrentIndex(i)
+            rig.load_character(rig.choice.itemData(i))
+            settle()
+            say("  skeleton of", rig.choice.itemText(i), "from", len(rig.rig.views) if rig.rig else 0, "stills")
+            if rig.rig:
+                rig.solve()
+                settle()
+                rig.lock()
+                settle()
+                win.go(2)
+                settle()
+    names.stop()
+
+
+def np_median(x):
+    import numpy as np
+
+    return np.median(x)

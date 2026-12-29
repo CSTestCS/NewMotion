@@ -40,6 +40,7 @@ jobs:
           $p = Start-Process dist\NewMotion\NewMotion.exe -ArgumentList '--self-test','selftest','tests\data\sample.mp4' -PassThru
           if (-not $p.WaitForExit(2100000)) { $p.Kill(); Get-Content selftest\selftest.log; throw 'self-test timed out' }
           Get-Content selftest\selftest.log
+          Get-Content selftest\crash.log -ErrorAction SilentlyContinue
           if ($p.ExitCode -ne 0) { throw "self-test failed ($($p.ExitCode))" }
       - uses: actions/upload-artifact@v4
         if: always()
