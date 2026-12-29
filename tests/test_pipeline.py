@@ -116,6 +116,23 @@ def test_hidden_joints_are_inferred_from_the_rest():
     assert e.max() < 0.25
 
 
+def test_joints_cut_off_by_the_picture_are_not_believed():
+    from newmotion.core.models import guessed_joints
+
+    k = np.zeros((133, 4))
+    k[:, :2] = [300, 200]
+    k[[5, 6, 11, 12, 13, 14, 15, 16], :2] = [[330, 150], [270, 150], [320, 300], [280, 300], [325, 420], [275, 420], [325, 520], [275, 520]]
+    k[17:23, :2] = [300, 530]
+    full = np.array([240, 60, 360, 545])
+    assert not guessed_joints(k, (720, 1280), full).any()
+    # The same figure cut off below the hips, with knees on the edge and ankles invented further up.
+    cut = k.copy()
+    cut[[13, 14], 1] = 398
+    cut[15:23, 1] = 370
+    g = guessed_joints(cut, (400, 1280), np.array([240, 60, 360, 399]))
+    assert g[13:23].all() and not g[:13].any()
+
+
 def test_scale_from_known_proportions():
     prop, _, cams, kps, truth = walking()
     mpp = calibrate.metres_per_pixel(kps, prop)

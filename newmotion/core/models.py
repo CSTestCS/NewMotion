@@ -218,6 +218,28 @@ def trust(score):
     return np.clip((np.asarray(score) - 0.2) / 0.6, 0, 1)
 
 
+def guessed_joints(k, shape, box) -> np.ndarray:
+    """Mask of joints (of ``k`` with raw scores) that cannot have been seen because the picture cuts the figure off."""
+    h, w = shape[:2]
+    size = max(box[2] - box[0], box[3] - box[1])
+    m = max(2.0, 0.02 * size)
+    # Joints beyond the edge are often squeezed against the edge itself.
+    out = (k[:, 0] < m) | (k[:, 1] < m) | (k[:, 0] > w - 1 - m) | (k[:, 1] > h - 1 - m)
+    if box[3] >= h - 1 - m:
+        feet = [15, 16, *range(17, 23)]
+        torso = np.linalg.norm((k[5, :2] + k[6, :2] - k[11, :2] - k[12, :2]) / 2)
+        # The body leaves the picture at the bottom, yet the feet are supposedly inside: they were invented.
+        invented = k[feet, 1].max() < h - 1 - 0.06 * size
+        for hip, knee, below in ((11, 13, [15, 17, 18, 19]), (12, 14, [16, 20, 21, 22])):
+            # A whole leg squeezed in above the edge; clearly seen joints (someone sitting) are left alone.
+            squeezed = np.linalg.norm(k[below[0], :2] - k[hip, :2]) < 0.9 * torso and k[below[0], 3] < 0.65
+            if invented or squeezed or out[knee]:
+                out[below] = True
+            if (invented or squeezed) and np.linalg.norm(k[knee, :2] - k[hip, :2]) < 0.6 * torso and k[knee, 3] < 0.65:
+                out[knee] = True
+    return out
+
+
 def estimate_pose(img: np.ndarray, box) -> np.ndarray:
     """Whole-body pose: (133, 4) of ``x``, ``y``, ``z`` in pixels and ``score``.
 
@@ -257,9 +279,7 @@ def estimate_pose(img: np.ndarray, box) -> np.ndarray:
     else:
         mpp = 1.7 / max(box[3] - box[1], 1.0)
     out[:, 2] /= mpp
-    # Joints beyond the edge of the picture are guesses.
-    h, w = img.shape[:2]
-    out[(out[:, 0] < 1) | (out[:, 1] < 1) | (out[:, 0] > w - 2) | (out[:, 1] > h - 2), 3] *= 0.15
+    out[guessed_joints(out, img.shape, box), 3] *= 0.15
     return out
 
 

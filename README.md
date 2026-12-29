@@ -37,6 +37,9 @@ The executable is not code-signed, so Windows SmartScreen may ask you to confirm
 * Limbs that no camera sees are filled in plausibly from the rest of the body, not measured.
 * Depth is less certain than position in the picture, above all for limbs pointing straight at the camera.
 * The zoom is assumed constant within a shot. Shots without any visible background texture are treated as locked off.
+* On a rendered test clip with known motion (two mannequins, three shots, moving cameras), joints in view were on average
+  5 to 11 cm from the truth relative to the hips, and the camera's direction was within 0.4 degrees. Most of the joint
+  error is depth; the error seen from the camera is a small fraction of it.
 * Finger motion is only recovered in close shots.
 
 ## Develop
