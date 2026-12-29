@@ -1,9 +1,11 @@
 """Shared widgets: video view, timeline and transport controls."""
 from __future__ import annotations
 
+from collections import OrderedDict
+
 import cv2
 import numpy as np
-from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QToolButton, QWidget
 
@@ -39,6 +41,57 @@ def label(text, kind="", wrap=False) -> QLabel:
         w.setObjectName(kind)
     w.setWordWrap(wrap)
     return w
+
+
+class Thumbnails(QObject):
+    """Makes small pictures one at a time between other events, so that the window never waits for them."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.video, self._known, self._todo = None, OrderedDict(), []
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._next)
+
+    def use(self, video):
+        """Set the video and forget what was asked for but not made yet."""
+        if video is not self.video:
+            self.video = video
+            self._known.clear()
+        self.stop()
+
+    def stop(self):
+        self._todo.clear()
+        self._timer.stop()
+
+    @property
+    def busy(self):
+        return bool(self._todo)
+
+    def ask(self, frame, box, size, show):
+        """Call ``show(pixmap)``: at once if the picture is known, otherwise as soon as it is made."""
+        key = (int(frame), tuple(int(round(float(v))) for v in box), size)
+        if key in self._known:
+            self._known.move_to_end(key)
+            show(self._known[key])
+            return
+        self._todo.append((key, box, show))
+        self._timer.start(0)
+
+    def _next(self):
+        if not self._todo:
+            self._timer.stop()
+            return
+        # In the order of the film, because jumping back and forth is slow.
+        k = min(range(len(self._todo)), key=lambda i: self._todo[i][0][0])
+        key, box, show = self._todo.pop(k)
+        try:
+            pix = thumbnail(self.video[key[0]], box, key[2])
+        except Exception:  # an unreadable frame leaves an empty picture
+            return
+        self._known[key] = pix
+        while len(self._known) > 3000:
+            self._known.popitem(last=False)
+        show(pix)
 
 
 class VideoView(QWidget):

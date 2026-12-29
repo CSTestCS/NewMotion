@@ -6,7 +6,9 @@ import sys
 
 
 def total_memory() -> int:
-    """Physical memory of this computer in bytes."""
+    """Physical memory of this computer in bytes (NEWMOTION_MEMORY_GB pretends another size, for tests)."""
+    if os.environ.get("NEWMOTION_MEMORY_GB"):
+        return int(float(os.environ["NEWMOTION_MEMORY_GB"]) * (1 << 30))
     try:
         if sys.platform == "win32":
             import ctypes

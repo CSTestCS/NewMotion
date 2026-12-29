@@ -20,9 +20,11 @@ The executable is not code-signed, so Windows SmartScreen may ask you to confirm
 
 1. **Footage.** Add a video. It is searched for cuts and characters. Colours, build, face and general appearance are
    recorded for every sighting, so a character is recognised again in other shots and when only partly visible.
-2. **Characters.** Confirm, reject, rename or merge the characters found. Scrub the video to check that nobody was
-   missed or confused; reassign a sighting, or draw a box around someone who was overlooked. Save the project whenever
-   you like, then choose the character to convert.
+2. **Characters.** Confirm, reject, rename or merge the characters found. If one of them shows two people, press
+   *Two people in one?*: all appearances are shown as pictures, those that look like someone else are marked already,
+   and a click corrects them. Clicking a box in the video corrects a single appearance, and *Add missed character* lets
+   you draw a box around somebody who was not found. Save the project whenever you like, then choose the character to
+   convert.
 3. **Skeleton.** Three stills showing the whole body are chosen and the skeleton is placed on them. It has every bone of
    a Mixamo rig. The front of each bone is blue and has a fin; its back is orange. Three markers are spread evenly
    along every bone. Drag joints to move them, drag a fin to roll a bone, and use the side view to correct depth.
@@ -56,3 +58,5 @@ python -m newmotion --self-test OUT [VIDEO [MODEL.fbx]]   # the whole workflow, 
 
 `newmotion/core` holds the FBX reader and writer, the skeleton, the solver and the networks, `newmotion/pipeline` the
 four processing stages, and `newmotion/ui` the interface. See `THIRD_PARTY.md` for the components used.
+
+If something goes wrong, the details are in `%LOCALAPPDATA%\NewMotion\newmotion.log`.

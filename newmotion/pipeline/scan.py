@@ -441,19 +441,25 @@ def lift_tracks(p: Project):
                 d.build[i] = describe_build(d.kps[i])
 
 
-def add_manual(project: Project, video: VideoReader, frame: int, box, char: int):
-    """Add a sighting the scan missed, and follow it to neighbouring samples until it is lost."""
+def find_missed(project: Project, video: VideoReader, frame: int, box, progress: Progress | None = None) -> list[Detections]:
+    """Look at someone the scan missed, and follow them to neighbouring samples until they are lost.
+
+    Leaves the project alone, because this runs in the background; see ``add_found``.
+    """
+    progress = progress or Progress()
+    progress(0, "Looking at the new character")
+    models.make_room(keep=("rtmw3d", "reid"))
     d = project.detections
     faces = models.FaceEmbedder()
     row = describe(video[frame], frame, np.array([[*box, 1.0]]), faces)
-    track = int(d.track.max(initial=-1)) + 1
-    row.track[:], row.char[:] = track, char
     new = [row]
     a, b = project.shots[project.shot_of(frame)]
     for direction in (1, -1):
         last = row
         f = frame + direction * project.sample_step
         while a <= f < b:
+            # The way forward is the first part of the bar, the way back the rest.
+            progress(((f - frame) if direction > 0 else (b - frame) + (frame - f)) / max(b - a, 1), f"Following the new character ({len(new)} sightings, frame {f + 1})")
             k = last.kps[0]
             good = k[:23, 3] > 0.35
             if good.sum() < 4:
@@ -467,25 +473,113 @@ def add_manual(project: Project, video: VideoReader, frame: int, box, char: int)
             seen = _iou(guess[None, :4], d.box[d.at(f)].astype(float)) if len(d.at(f)) else np.zeros((1, 0))
             if (r.kps[0, :17, 3] > KP_OK).sum() < 4 or sim < 0.5 or seen.max(initial=0) > 0.5:
                 break
-            r.track[:], r.char[:] = track, char
             new.append(r)
             last = r
             f += direction * project.sample_step
-    for r in new:
+    return new
+
+
+def add_found(project: Project, found: list[Detections], char: int):
+    d = project.detections
+    track = int(d.track.max(initial=-1)) + 1
+    for r in found:
+        r.track[:], r.char[:] = track, char
         d.append(r)
-    return len(new)
+    project.drop_results(char)
+
+
+def reassign(project: Project, chosen, to_char: int) -> int:
+    """Give the sightings ``chosen`` (indices) to another character, cutting their tracks where needed."""
+    d = project.detections
+    sel = np.zeros(len(d), bool)
+    sel[chosen] = True
+    for c in set(d.char[sel].tolist()) | {to_char}:
+        project.drop_results(c)
+    for t in np.unique(d.track[sel]):
+        idx = np.flatnonzero(d.track == t)
+        on = sel[idx]
+        if on.all():
+            continue
+        for run in np.split(np.arange(len(idx)), np.flatnonzero(np.diff(on)) + 1):
+            if on[run[0]]:
+                d.track[idx[run]] = d.track.max() + 1
+    d.char[sel] = to_char
+    return int(sel.sum())
 
 
 def split_track(project: Project, det_index: int, to_char: int, scope: str):
     """Reassign a sighting: ``scope`` is 'one', 'after', 'before' or 'track'."""
     d = project.detections
-    t, f = d.track[det_index], d.frame[det_index]
-    same = d.track == t
+    f = d.frame[det_index]
+    # Parts of the same track that belong to someone else already are not touched.
+    same = (d.track == d.track[det_index]) & (d.char == d.char[det_index])
     sel = {"one": np.arange(len(d)) == det_index, "after": same & (d.frame >= f), "before": same & (d.frame <= f), "track": same}[scope]
-    old = set(d.char[sel].tolist()) | {to_char}
-    if scope != "track" and (same & ~sel).any():
-        d.track[sel] = d.track.max() + 1
-    d.char[sel] = to_char
-    for c in old:
-        project.drop_results(c)
-    return int(sel.sum())
+    return reassign(project, np.flatnonzero(sel), to_char)
+
+
+def overlapping(project: Project, frame: int, box):
+    """The sighting nearest in time that a box drawn at ``frame`` covers, or ``None``."""
+    d = project.detections
+    best, found = 0.45, None
+    for c in {int(x) for x in np.unique(d.char)}:
+        b = project.box_at(c, frame)
+        if b is None:
+            continue
+        a, e = project.shots[project.shot_of(frame)]
+        idx = np.flatnonzero((d.char == c) & (d.frame >= a) & (d.frame < e))
+        now = idx[d.frame[idx] == frame]
+        # Several people can share one label at this very moment: that is what is being corrected.
+        for i, q in [(int(i), d.box[i].astype(float)) for i in now] or [(int(idx[np.argmin(np.abs(d.frame[idx] - frame))]), b)]:
+            v = float(_iou(np.asarray(box, float)[None, :4], q[None, :4])[0, 0])
+            if v > best:
+                best, found = v, i
+    return found
+
+
+def suggest_split(project: Project, cid: int) -> np.ndarray:
+    """Which sightings of a character most likely show a second person (a mask over all sightings)."""
+    d = project.detections
+    out = np.zeros(len(d), bool)
+    mine = d.char == cid
+    tracks = np.unique(d.track[mine])
+    if len(tracks) > 1:
+        tr = [TrackSummary(d, np.flatnonzero(mine & (d.track == t))) for t in tracks]
+        n = len(tr)
+        sim, clash = np.zeros((n, n)), np.zeros((n, n), bool)
+        for i in range(n):
+            for j in range(i + 1, n):
+                clash[i, j] = clash[j, i] = len(np.intersect1d(tr[i].frames, tr[j].frames)) > 0
+                sim[i, j] = sim[j, i] = similarity(tr[i], tr[j])
+        weight = np.array([min(t.weight, 12) for t in tr], float)
+        groups = [[i] for i in range(n)]
+        while len(groups) > 2:
+            pairs = [(x, y) for x in range(len(groups)) for y in range(x + 1, len(groups)) if not clash[np.ix_(groups[x], groups[y])].any()]
+            if not pairs:
+                break
+            x, y = max(pairs, key=lambda q: float(np.average(sim[np.ix_(groups[q[0]], groups[q[1]])], weights=np.outer(weight[groups[q[0]]], weight[groups[q[1]]]))))
+            groups[x] += groups.pop(y)
+        groups.sort(key=lambda g: -sum(tr[i].weight for i in g))
+        for i in groups[1]:
+            out[tr[i].idx] = True
+        return out
+    idx = np.flatnonzero(mine)
+    cut, change = best_cut(d.emb[idx])
+    if change > 0.25:
+        part = idx[cut:] if len(idx) - cut <= cut else idx[:cut]
+        out[part] = True
+    return out
+
+
+def best_cut(emb) -> tuple[int, float]:
+    """Where a sequence of appearance codes changes most, and by how much (1 - cosine)."""
+    n = len(emb)
+    if n < 2:
+        return n, 0.0
+    total = np.cumsum(emb, 0)
+    left, right = total[:-1], total[-1] - total[:-1]
+    cos = (left * right).sum(1) / np.maximum(np.linalg.norm(left, axis=1) * np.linalg.norm(right, axis=1), 1e-9)
+    # One odd picture at either end says little.
+    edge = np.minimum(np.arange(1, n), np.arange(n - 1, 0, -1))
+    change = (1 - cos) * np.minimum(edge / 2, 1)
+    k = int(np.argmax(change))
+    return k + 1, float(change[k])

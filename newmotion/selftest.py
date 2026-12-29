@@ -171,16 +171,16 @@ def _run(out: Path, args, say):
     settle()
     assert win.project.motions, "project did not reload"
     say("project reloaded")
-    _wrong_identity(app, win, settle, shot, say)
+    _wrong_identity(app, win, out, settle, shot, say)
     win.dirty = False
     win.close()
 
 
-def _wrong_identity(app, win, settle, shot, say):
+def _wrong_identity(app, win, out, settle, shot, say):
     """Two people were taken for one: tell them apart with the mouse, in every way the page offers."""
     from PySide6.QtCore import QPoint, Qt, QTimer
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QInputDialog, QLineEdit
+    from PySide6.QtWidgets import QInputDialog, QLineEdit, QPushButton
 
     start = str(Path(win.project.path).with_name("identity.nmproj"))
     win.project.path = start
@@ -216,8 +216,13 @@ def _wrong_identity(app, win, settle, shot, say):
         a = next(a for a in m.actions() if a.text() == texts[-1])
         QTest.mouseClick(m, Qt.LeftButton, Qt.NoModifier, m.actionGeometry(a).center())
 
-    for way in ("This whole appearance is…", "From here on it is…", "Only this frame is…", "drawn"):
+    import shutil
+
+    keep = start + ".original"
+    shutil.copy(start, keep)
+    for way in ("Two people in one?", "This whole appearance is…", "From here on it is…", "Only this frame is…", "drawn", "missed"):
         win.dirty = False
+        shutil.copy(keep, start)
         win.open_project(start)
         settle()
         win.go(1)
@@ -228,22 +233,43 @@ def _wrong_identity(app, win, settle, shot, say):
         cid = win.project.characters[0].id
         page.select(cid, seek=False)
         box = page._boxes()[-1][1]
+        if way == "missed":  # as if the scan had never seen this person
+            there = d.track != d.track[page._boxes()[-1][0]]
+            for f in d.FIELDS:
+                setattr(d, f, getattr(d, f)[there])
         r = page.view.frame_rect()
         s = r.width() / win.project.width
         pos = lambda x, y: QPoint(int(r.x() + x * s), int(r.y() + y * s))  # noqa: E731
-        if way == "drawn":
+        if way == "Two people in one?":
+
+            def separate():
+                m = app.activeModalWidget()
+                if m is None or not hasattr(m, "chosen"):
+                    QTimer.singleShot(50, separate)
+                    return
+                if page.thumbs.busy:  # wait for the pictures
+                    QTimer.singleShot(50, separate)
+                    return
+                m.grab().save(str(out / "6_two_people.png"))
+                QTest.keyClicks(m.name, "Second")
+                QTest.mouseClick(m.ok, Qt.LeftButton)
+
+            QTimer.singleShot(100, separate)
+            b = next(b for b in page.cards[cid].findChildren(QPushButton) if b.text() == way)
+            QTest.mouseClick(b, Qt.LeftButton)
+        elif way in ("drawn", "missed"):
             QTest.mouseClick(page.add_button, Qt.LeftButton)
             QTest.mousePress(page.view, Qt.LeftButton, Qt.NoModifier, pos(box[0] + 2, box[1] + 2))
             QTest.mouseMove(page.view, pos((box[0] + box[2]) / 2, (box[1] + box[3]) / 2))
             settle()
-            QTimer.singleShot(100, lambda: choose("New character…"))
+            QTimer.singleShot(100, lambda: choose(*(["This whole appearance is…"] if way == "drawn" else []), "New character…"))
             QTest.mouseRelease(page.view, Qt.LeftButton, Qt.NoModifier, pos(box[2] - 2, box[3] - 2))
         else:
             QTimer.singleShot(100, lambda: choose(way, "New character…"))
             QTest.mouseClick(page.view, Qt.LeftButton, Qt.NoModifier, pos((box[0] + box[2]) / 2, (box[1] + box[3]) / 2))
         settle()
         say("identity,", way, [(c.name, int((d.char == c.id).sum())) for c in win.project.characters])
-        assert "Second" in [c.name for c in win.project.characters]
+        assert [c.name for c in win.project.characters][1:] == ["Second"]
         shot("6_identity")
         page.confirm_all()
         page.finish()

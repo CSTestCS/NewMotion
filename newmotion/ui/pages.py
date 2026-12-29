@@ -19,7 +19,7 @@ from ..core.solver import Pose
 from . import theme
 from .rig_canvas import RigCanvas, draw_skeleton, pretty
 from .viewport import Viewport
-from .widgets import Timeline, Transport, VideoView, label, thumbnail
+from .widgets import Thumbnails, Timeline, Transport, VideoView, label
 
 VIDEO_FILTER = "Video files (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mpg *.mpeg *.wmv *.flv *.ts *.mts);;All files (*)"
 
@@ -157,6 +157,7 @@ class StartPage(Page):
 class CharacterCard(QFrame):
     clicked = Signal(int)
     changed = Signal()
+    split = Signal(int)
 
     def __init__(self, page, char, thumbs, stats):
         super().__init__()
@@ -180,13 +181,15 @@ class CharacterCard(QFrame):
         lay.addLayout(top)
         pics = QHBoxLayout()
         pics.setSpacing(3)
-        for t in thumbs:
+        for frame, box in thumbs:
             w = label("")
-            w.setPixmap(t)
+            w.setFixedSize(66, 66)
+            page.thumbs.ask(frame, box, 66, w.setPixmap)
             pics.addWidget(w)
         pics.addStretch(1)
         lay.addLayout(pics)
-        lay.addWidget(label(stats, "muted"))
+        two = button("Two people in one?", lambda: self.split.emit(self.char.id), tip="Look through this character's appearances and separate those that show someone else")
+        lay.addLayout(row(label(stats, "muted"), None, two))
         self.ok = button("Confirm", lambda: self._status("confirmed"), "good", checkable=True)
         self.no = button("Reject", lambda: self._status("rejected"), "bad", "Not a character you want, or not a character at all", True)
         self.ok.setChecked(char.status == "confirmed")
@@ -219,8 +222,9 @@ class CharactersPage(Page):
         super().__init__(app)
         self.current = None
         self.cards = {}
+        self.thumbs = Thumbnails(self)
         self.lay.addLayout(row(label("Characters", "h1"), None))
-        self.lay.addWidget(label("Confirm who is who. Scrub through the footage and click any box to correct it. Two people on screen together are never merged automatically.", "muted", True))
+        self.lay.addWidget(label("Confirm who is who. If one character shows two people, press “Two people in one?”. If one person was found twice, tick both and merge. You can also click any box in the video to correct it.", "muted", True))
         split = QSplitter()
         self.lay.addWidget(split, 1)
         left = QWidget()
@@ -246,7 +250,7 @@ class CharactersPage(Page):
         g.addWidget(label("Stricter", "muted"))
         g.addWidget(button("Regroup", self.regroup, tip="Group all appearances again with this strictness. Corrections are discarded."))
         ll.addLayout(g)
-        left.setMinimumWidth(330)
+        left.setMinimumWidth(362)
         split.addWidget(left)
         right = QWidget()
         rl = QVBoxLayout(right)
@@ -259,7 +263,7 @@ class CharactersPage(Page):
         rl.addWidget(self.view, 1)
         self.transport = Transport()
         self.transport.changed.connect(self._frame)
-        self.add_button = button("Add missed character", tip="Draw a box around someone the scan did not find", checkable=True)
+        self.add_button = button("Add missed character", tip="Draw a box around someone the scan did not find, or found under the wrong name", checkable=True)
         self.only = QCheckBox("Jump to unassigned")
         self.only.hide()
         rl.addLayout(row(self.transport, self.add_button))
@@ -268,7 +272,7 @@ class CharactersPage(Page):
         rl.addWidget(self.timeline)
         split.addWidget(right)
         split.setStretchFactor(1, 1)
-        split.setSizes([340, 900])
+        split.setSizes([366, 900])
         self.next_button = button("Save and continue", self.finish, "primary")
         self.status = label("", "muted")
         self.lay.addLayout(row(self.status, None, self.next_button))
@@ -283,6 +287,7 @@ class CharactersPage(Page):
 
     def leave(self):
         self.transport.pause()
+        self.thumbs.stop()
 
     def spans(self, cid):
         d, step = self.project.detections, self.project.sample_step
@@ -298,22 +303,25 @@ class CharactersPage(Page):
 
     def refresh(self):
         p, d = self.project, self.project.detections
+        self.cards = {}
+        self.thumbs.use(self.video)  # drops requests of the cards that go away now
         while self.list_lay.count():
             w = self.list_lay.takeAt(0).widget()
             if w:
+                w.hide()
                 w.deleteLater()
-        self.cards = {}
         for c in list(p.characters):
             idx = np.flatnonzero(d.char == c.id)
             if not len(idx):
                 p.characters.remove(c)
                 continue
-            thumbs = [thumbnail(self.video[int(d.frame[i])], d.box[i], 66) for i in self._examples(idx)]
+            thumbs = [(int(d.frame[i]), d.box[i].copy()) for i in self._examples(idx)]
             shots = len({p.shot_of(int(f)) for f in d.frame[idx]})
             sec = len(idx) * p.sample_step / p.fps
             card = CharacterCard(self, c, thumbs, f"On screen {sec:.1f} s in {shots} shot{'s' if shots != 1 else ''}")
             card.clicked.connect(self.select)
             card.changed.connect(self._changed)
+            card.split.connect(self.separate, Qt.QueuedConnection)
             self.cards[c.id] = card
             self.list_lay.addWidget(card)
         self.list_lay.addStretch(1)
@@ -374,6 +382,33 @@ class CharactersPage(Page):
                 break
         for k in ids[1:]:
             self.project.merge(ids[0], k)
+        self.app.touch()
+        self.refresh()
+
+    def separate(self, cid):
+        from ..pipeline import scan
+        from .split_dialog import SplitDialog
+
+        if self.project.character(cid) is None:
+            return
+        self.transport.pause()
+        self.select(cid, seek=False)
+        self.thumbs.stop()
+        dlg = SplitDialog(self, self.project, self.thumbs, cid)
+        if dlg.exec() == SplitDialog.Accepted:
+            who = dlg.who.currentData()
+            target = self._named(dlg.name.text()) if who == "new" else who
+            if target != cid:
+                scan.reassign(self.project, dlg.chosen(), target)
+                self.app.touch()
+                self.current = target
+        self.refresh()  # also asks again for pictures that had to wait
+        dlg.deleteLater()
+
+    def _edited(self, *cids):
+        """Show the result of a correction, with the last of ``cids`` selected."""
+        if self.project.character(cids[-1]):
+            self.current = cids[-1]
         self.app.touch()
         self.refresh()
 
@@ -475,18 +510,30 @@ class CharactersPage(Page):
         self.view.update()
         if r.width() < 10 or r.height() < 10:
             return
+        p, f = self.project, self.transport.frame
+        box = (max(0.0, r.left()), max(0.0, r.top()), min(float(p.width), r.right()), min(float(p.height), r.bottom()))
+        if box[2] - box[0] < 10 or box[3] - box[1] < 10:
+            return
+        from ..pipeline import scan
+
+        there = scan.overlapping(p, f, box)
+        if there is not None:  # someone who was found already, but under the wrong name
+            self._menu(there, int(p.detections.char[there]))
+            return
         m = QMenu(self)
         chosen = self._character_actions(m)
         act = m.exec(QCursor.pos())
-        if act in chosen:
-            cid = chosen[act]
-            cid = self._new() if cid == "new" else cid
-            if cid is None:
-                return
-            f, box = self.transport.frame, (max(0, r.left()), max(0, r.top()), min(self.project.width, r.right()), min(self.project.height, r.bottom()))
-            from ..pipeline import scan
+        target = chosen.get(act)
+        name = self._ask_name() if target == "new" else None
+        if target is None or (target == "new" and name is None):
+            return
 
-            self.app.tasks.run("Adding character", lambda pr: scan.add_manual(self.project, self.video, f, box, cid), lambda n: (self.project.drop_results(cid), self.app.touch(), self.refresh()))
+        def done(found):
+            cid = self._named(name) if target == "new" else target
+            scan.add_found(p, found, cid)
+            self._edited(cid)
+
+        self.app.tasks.run("Adding character", lambda pr: scan.find_missed(p, self.video, f, box, pr), done)
 
     def _character_actions(self, menu, skip=None):
         acts = {}
@@ -497,18 +544,26 @@ class CharactersPage(Page):
         acts[menu.addAction("New character…")] = "new"
         return acts
 
-    def _new(self):
-        name, ok = QInputDialog.getText(self, "New character", "Name")
-        if not ok:
-            return None
-        return self.project.new_character(name.strip() or None).id
+    def _ask_name(self):
+        name, ok = QInputDialog.getText(self, "New character", "Name (optional)")
+        return name if ok else None
+
+    def _named(self, name):
+        """The character called ``name``, or a new one."""
+        name = name.strip()
+        known = next((c.id for c in self.project.characters if name and c.name.casefold() == name.casefold()), None)
+        if known is not None:
+            return known
+        c = self.project.new_character(name or None)
+        c.status = "confirmed"  # nobody has to confirm what they just said themselves
+        return c.id
 
     def _menu(self, det, cid):
         from ..pipeline import scan
 
         m = QMenu(self)
         c = self.project.character(cid)
-        head = m.addAction(c.name if c else "Ignored")
+        head = m.addAction(f"This box is {c.name if c else 'ignored'}. Correct it:")
         head.setEnabled(False)
         m.addSeparator()
         acts = {}
@@ -521,12 +576,14 @@ class CharactersPage(Page):
         act = m.exec(QCursor.pos())
         if act in acts:
             scope, target = acts[act]
-            target = self._new() if target == "new" else target
-            if target is None:
-                return
-            scan.split_track(self.project, det, target, scope)
-            self.app.touch()
-            self.refresh()
+            if target == "new":
+                name = self._ask_name()
+                if name is None:
+                    return
+                target = self._named(name)
+            if target != cid:
+                scan.split_track(self.project, det, target, scope)
+                self._edited(cid, target)
 
     def keyPressEvent(self, e):
         if not self.transport.key(e):

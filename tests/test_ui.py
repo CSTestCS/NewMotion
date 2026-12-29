@@ -8,10 +8,10 @@ import pytest
 from newmotion.core import skeleton as sk
 from newmotion.core.project import Detections, Project, RigView
 from newmotion.pipeline import scan
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt, QTimer
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 SAMPLE = Path(__file__).parent / "data" / "sample.mp4"
 
@@ -115,7 +115,7 @@ def window(app, monkeypatch, tmp_path):
     emb = np.eye(8, dtype=np.float32)[who]
     p.detections = Detections(
         frame=frames, box=box, score=np.ones(n, np.float32), track=who.copy(), char=who.copy(), kps=np.zeros((n, 133, 4), np.float32), emb=emb, face=np.zeros((n, 128), np.float32),
-        face_size=np.zeros(n, np.float32), colour=np.zeros((n, 6, 40), np.float32), parts=np.zeros((n, 6), np.float32), build=np.zeros((n, 8), np.float32),
+        face_size=np.zeros(n, np.float32), colour=np.zeros((n, 8, 40), np.float32), parts=np.zeros((n, 8), np.float32), build=np.zeros((n, 6), np.float32),
     )  # fmt: skip
     p.new_character("Ada")
     p.new_character("Bo")
@@ -180,3 +180,113 @@ def test_bone_shapes_skip_bones_without_length(app):
     P[b] = P[a]
     tris, cols = bone_shapes(P, R)
     assert np.isfinite(tris).all() and np.isfinite(cols).all() and len(tris) < len(sk.SEGMENTS) * 24
+
+
+def one_identity(window):
+    """Both people are taken for Ada."""
+    p = window.project
+    truth = p.detections.char.copy()
+    p.merge(0, 1)
+    window.pages[1].refresh()
+    return p, truth
+
+
+def test_separating_two_people_that_share_an_identity(window, app):
+    from newmotion.ui.split_dialog import SplitDialog
+
+    p, truth = one_identity(window)
+    page = window.pages[1]
+
+    def answer():
+        dlg = app.activeModalWidget()
+        if not isinstance(dlg, SplitDialog):
+            QTimer.singleShot(20, answer)
+            return
+        dlg.name.setText("Bo")
+        QTest.mouseClick(dlg.ok, Qt.LeftButton)
+
+    QTimer.singleShot(50, answer)
+    page.separate(0)
+    assert [c.name for c in p.characters] == ["Ada", "Bo"]
+    assert len(set(zip(truth.tolist(), p.detections.char.tolist()))) == 2  # exactly the two people
+    assert p.characters[1].status == "confirmed" and page.current == p.characters[1].id
+
+
+def test_split_window_needs_someone_on_each_side(window):
+    from newmotion.ui.split_dialog import SplitDialog
+
+    p, truth = one_identity(window)
+    dlg = SplitDialog(window, p, window.pages[1].thumbs, 0)
+    assert dlg.ok.isEnabled()  # a suggestion is marked already
+    pics = [w for _, _, ws in dlg.parts for w in ws]
+    for w in pics:
+        w.marked = True
+    dlg._update()
+    assert not dlg.ok.isEnabled()
+    for w in pics:
+        w.marked = False
+    dlg._update()
+    assert not dlg.ok.isEnabled()
+    QTest.mouseClick(pics[0], Qt.LeftButton)
+    assert dlg.ok.isEnabled() and 0 < len(dlg.chosen()) < len(p.detections)
+    dlg.reject()
+
+
+def test_change_of_person_within_an_appearance_is_cut_exactly(window):
+    from newmotion.ui.split_dialog import SplitDialog
+
+    p, _ = one_identity(window)
+    d = p.detections
+    keep = d.track == 0
+    for f in d.FIELDS:
+        setattr(d, f, getattr(d, f)[keep])
+    d.emb[:6], d.emb[6:] = np.eye(8)[0], np.eye(8)[1]
+    dlg = SplitDialog(window, p, window.pages[1].thumbs, 0)
+    assert dlg.chosen().tolist() == [6, 7, 8]
+    assert scan.reassign(p, dlg.chosen(), p.new_character("Bo").id) == 3
+    assert len(set(d.track.tolist())) == 2
+    dlg.reject()
+
+
+def test_drawing_over_someone_corrects_them_instead_of_adding_them_twice(window, monkeypatch):
+    p, _ = one_identity(window)
+    page = window.pages[1]
+    page.transport.seek(8)
+    asked = []
+    monkeypatch.setattr(page, "_menu", lambda det, cid: asked.append((det, cid)))
+    n = len(p.detections)
+    page.add_button.setChecked(True)
+    page._press(QPointF(505, 40), None)
+    page._release(QPointF(690, 380), None)
+    assert asked == [(int(np.flatnonzero((p.detections.frame == 8) & (p.detections.track == 1))[0]), 0)]
+    assert len(p.detections) == n
+    # Off the picture there is nothing to add.
+    page.add_button.setChecked(True)
+    page._press(QPointF(1200, 40), None)
+    page._release(QPointF(1300, 380), None)
+    assert len(asked) == 1 and not window.tasks.busy
+
+
+def test_a_name_in_use_means_that_character(window):
+    page = window.pages[1]
+    assert page._named(" bo ") == 1
+    c = window.project.character(page._named(""))
+    assert c.name == "Character 3" and c.status == "confirmed"
+
+
+def test_editing_does_not_wait_for_pictures(window, monkeypatch, app):
+    from newmotion.core.video import VideoReader
+
+    page = window.pages[1]
+    asked = []
+    real = VideoReader.__getitem__
+    monkeypatch.setattr(VideoReader, "__getitem__", lambda self, f: asked.append(f) or real(self, f))
+    page.thumbs._known.clear()
+    page.refresh()
+    assert len(asked) <= 1  # only the picture on show
+    while page.thumbs.busy:
+        app.processEvents()
+    assert all(not w.pixmap().isNull() for c in page.cards.values() for w in c.findChildren(QLabel) if w.width() == 66)
+    asked.clear()
+    page.refresh()
+    assert len(asked) <= 1 and not page.thumbs.busy  # they are remembered

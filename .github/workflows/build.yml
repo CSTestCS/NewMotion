@@ -34,7 +34,9 @@ jobs:
         with:
           path: model-cache
           key: models-${{ hashFiles('newmotion/core/model_manifest.py') }}
-      - name: Run the packaged app end to end
+      - name: Run the packaged app end to end, as on a computer with little memory
+        env:
+          NEWMOTION_MEMORY_GB: "8"
         shell: pwsh
         run: |
           $p = Start-Process dist\NewMotion\NewMotion.exe -ArgumentList '--self-test','selftest','tests\data\sample.mp4' -PassThru
