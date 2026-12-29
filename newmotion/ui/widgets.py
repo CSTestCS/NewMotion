@@ -188,11 +188,11 @@ class Transport(QWidget):
             lay.addWidget(b)
             return b
 
-        button("⏮", "Previous shot (Page Up)", lambda: self.jump(-1))
-        button("◀", "Previous frame (Left arrow)", lambda: self.set(self.frame - 1))
-        self.play_button = button("▶ Play", "Play or pause (Space)", self.toggle)
-        button("▶", "Next frame (Right arrow)", lambda: self.set(self.frame + 1))
-        button("⏭", "Next shot (Page Down)", lambda: self.jump(1))
+        button("|◄", "Previous shot (Page Up)", lambda: self.jump(-1))
+        button("◄", "Previous frame (Left arrow)", lambda: self.set(self.frame - 1))
+        self.play_button = button("►  Play", "Play or pause (Space)", self.toggle)
+        button("►", "Next frame (Right arrow)", lambda: self.set(self.frame + 1))
+        button("►|", "Next shot (Page Down)", lambda: self.jump(1))
         self.info = label("", "muted")
         lay.addSpacing(8)
         lay.addWidget(self.info)
@@ -249,7 +249,7 @@ class Transport(QWidget):
 
     def pause(self):
         self._timer.stop()
-        self.play_button.setText("▶ Play")
+        self.play_button.setText("►  Play")
 
     def _tick(self):
         f = self._from + int(self._clock.elapsed() * self.fps / 1000)

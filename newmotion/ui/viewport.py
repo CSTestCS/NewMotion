@@ -1,10 +1,13 @@
 """OpenGL preview: character, skeleton, scanned location and camera path."""
 from __future__ import annotations
 
+import os
+import sys
+
 import cv2
 import moderngl
 import numpy as np
-from PySide6.QtCore import QByteArray, Qt, Signal
+from PySide6.QtCore import QByteArray, QSettings, Qt, Signal
 from PySide6.QtGui import QOpenGLContext, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -69,7 +72,15 @@ class _QtLoader:
         pass
 
 
+def software_rendering() -> bool:
+    return os.environ.get("QT_OPENGL") == "software"
+
+
 def configure_format():
+    """Choose the graphics set-up.  Must run before the application object exists."""
+    if sys.platform == "win32" and (software_rendering() or QSettings("NewMotion", "NewMotion").value("software_gl", False, bool)):
+        # The renderer bundled with Qt works without a graphics driver, but offers an old version unless told otherwise.
+        os.environ.update(QT_OPENGL="software", MESA_GL_VERSION_OVERRIDE="3.3", MESA_GLSL_VERSION_OVERRIDE="330")
     f = QSurfaceFormat()
     f.setVersion(3, 3)
     f.setProfile(QSurfaceFormat.CoreProfile)
@@ -162,7 +173,11 @@ class Viewport(QOpenGLWidget):
             self._meshes, self._scan = [], None
         except Exception as exc:
             self.ctx = None
-            self.failed.emit(f"3D preview needs OpenGL 3.3: {exc}")
+            if sys.platform == "win32" and not software_rendering():
+                QSettings("NewMotion", "NewMotion").setValue("software_gl", True)
+                self.failed.emit("This computer's graphics driver cannot show the 3D preview. Restart NewMotion to use the built-in software renderer instead. Exporting works either way.")
+            else:
+                self.failed.emit(f"3D preview needs OpenGL 3.3: {exc}")
 
     def _upload_mesh(self):
         for m in self._meshes:

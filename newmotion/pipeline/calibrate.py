@@ -141,7 +141,7 @@ def initial_pose(kps, focal, centre, prop: sk.Proportions) -> Pose:
     # First fit directly to the lifted 3D points: well-behaved from any starting pose.
     use = np.flatnonzero(~sk.KP_IS_FINGER)
     pts = PointSet(sk.KP_JOINT[use], prop.kp_offsets[use])
-    goal, conf = p[:, sk.KP_ID[use]], np.clip(kps[:, sk.KP_ID[use], 3], 0, 1)
+    goal, conf = p[:, sk.KP_ID[use]], models.trust(kps[:, sk.KP_ID[use], 3])
 
     def build(n, ps, g, pp, jac):
         pos, j = jac(pts)
@@ -163,7 +163,7 @@ def fit_fingers(pose: Pose, offsets, cams: Cameras, kps, smooth=0.0, iterations=
         rows = np.searchsorted(sk.KP_ID, ids)
         wrist = PointSet([sk.INDEX[side + "Hand"]], np.zeros((1, 3)))
         pts = PointSet(sk.KP_JOINT[rows], np.zeros((20, 3)))
-        conf = np.clip(kps[:, ids, 3], 0, 1)
+        conf = models.trust(kps[:, ids, 3])
         # The hand detector is trusted only when most of the hand is seen.
         seen = np.clip((conf.mean(1) - 0.25) / 0.25, 0, 1)[:, None]
         g, p = pose.fk(offsets)
@@ -363,7 +363,7 @@ def place_skeleton(rig: Rig, centre):
     pose = initial_pose(kps, cams.f, centre, prop)
     use = np.flatnonzero(~sk.KP_IS_FINGER | np.isin(sk.KP_ID, [96, 100, 104, 108, 117, 121, 125, 129]))
     ids = sk.KP_ID[use]
-    conf = np.clip(kps[:, ids, 3], 0, 1) ** 2
+    conf = models.trust(kps[:, ids, 3]) ** 2
     scale_px = np.array([max(v.box[3] - v.box[1], 50) for v in views])[:, None]
     hips = kps[:, [11, 12], 2].mean(1, keepdims=True)
     # Depth is measured from the hips joint, which sits just above the hip-socket midpoint.

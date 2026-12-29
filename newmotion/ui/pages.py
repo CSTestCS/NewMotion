@@ -549,7 +549,7 @@ class StillPanel(QFrame):
         self.side.setCheckable(True)
         self.side.setToolTip("See the pose from the side and drag joints nearer or further")
         self.swap = QToolButton()
-        self.swap.setText("Another still ▸")
+        self.swap.setText("Change")
         self.swap.setToolTip("Replace this still with a different moment")
         self.swap.clicked.connect(lambda: page.swap(index))
         lay.addLayout(row(self.title, None, self.side, self.swap, spacing=2))
@@ -673,7 +673,7 @@ class RigPage(Page):
         for i, s in enumerate(self.stills):
             v = rig.views[i] if rig and i < len(rig.views) else None
             s.canvas.set_view(v, self.video[v.frame] if v else None)
-            s.title.setText(f"Still {i + 1}" + (f"  ·  frame {v.frame + 1}" if v else ""))
+            s.title.setText(f"Frame {v.frame + 1}" if v else f"Still {i + 1}")
             s.swap.setEnabled(v is not None)
         if rig:
             self.height_box.blockSignals(True)
@@ -802,9 +802,8 @@ class MotionPage(Page):
         b.addWidget(label("2. Motion", "h2"))
         self.char_text = label("", "", True)
         b.addWidget(self.char_text)
-        self.outline = QCheckBox("Use the character's outline")
-        self.outline.setToolTip("Segments the character in every frame. Improves hidden limbs and crowded shots; slower.")
-        self.outline.setChecked(True)
+        self.outline = QCheckBox("Separate overlapping characters")
+        self.outline.setToolTip("Cuts the character out of every frame, so that limbs are not confused with someone else's in crowded shots. Several times slower.")
         self.mirror = QCheckBox("Double-check every frame")
         self.mirror.setToolTip("Reads each frame twice, once mirrored, which cancels detector bias. Twice the time.")
         self.mirror.setChecked(True)

@@ -83,6 +83,17 @@ def _run(out: Path, args, say):
     rig.export(out / "skeleton.fbx", np.tile(np.eye(3), (4, sk.N, 1, 1)), np.tile([0, prop.hip_height, 0], (4, 1)), prop.hip_height, 24)
     assert len(FbxCharacter(out / "skeleton.fbx").map) == sk.N
     say("FBX round trip ok")
+    from newmotion.ui.viewport import Viewport
+
+    view, trouble = Viewport(), []
+    view.failed.connect(trouble.append)
+    view.resize(320, 240)
+    view.show()
+    settle()
+    if view.ctx is None:
+        raise RuntimeError("OpenGL did not start: " + " ".join(trouble))
+    say("OpenGL:", view.ctx.info["GL_RENDERER"], view.ctx.info["GL_VERSION"])
+    view.close()
     if not args:
         win.dirty = False
         win.close()

@@ -6,8 +6,8 @@ a limb of known length that looks short must point towards or away from the
 lens, and the figure's apparent size gives its distance.
 
 Evidence comes from detected joints, from three markers on every bone that are
-followed through the pixels from frame to frame, from the character's outline,
-and from contact with the ground.  When a joint is hidden, the visible markers
+followed through the pixels from frame to frame, and from contact with the
+ground.  When a joint is hidden, the visible markers
 of the same bone and its neighbours still determine it.
 """
 from __future__ import annotations
@@ -32,7 +32,7 @@ WINDOW, OVERLAP = 260, 30
 @dataclass
 class Options:
     accurate_pose: bool = True  # average each frame with its mirror image
-    outline: bool = True  # segment the character in every frame
+    outline: bool = False  # segment the character in every frame, to keep overlapping characters apart
     markers: bool = True  # follow the bone markers through the pixels
     contacts: bool = True  # keep planted feet still
     smoothing: float = 1.0
@@ -144,24 +144,18 @@ def _outline(img, box, k, others):
 
 
 def _lookup(info, uv):
-    """Distance outside the outline at pixels ``uv`` (M, 2) and its image gradient."""
+    """Distance outside the outline, in pixels, at positions ``uv`` (M, 2)."""
     dist, s, x0, y0, _ = info
     x, y = ((uv[:, 0] - x0) / s).astype(np.float32), ((uv[:, 1] - y0) / s).astype(np.float32)
     h, w = dist.shape
-
-    def at(x, y):
-        return cv2.remap(dist, x[None], y[None], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
-
-    d = at(x, y)
-    g = np.stack([(at(x + 1, y) - at(x - 1, y)) / (2 * s), (at(x, y + 1) - at(x, y - 1)) / (2 * s)], 1)
-    inside = (x > 0) & (y > 0) & (x < w - 1) & (y < h - 1)
-    return np.where(inside, d, 0), g * inside[:, None]
+    d = cv2.remap(dist, x[None], y[None], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
+    return np.where((x > 0) & (y > 0) & (x < w - 1) & (y < h - 1), d, 0)
 
 
 def _discount_outside(k, info):
-    d, _ = _lookup(info, k[:, :2])
+    """Trust joints outside the visible outline less: they are hidden, or belong to someone else."""
     size = info[0].shape[0] * info[1]
-    k[:, 3] *= np.clip(1.15 - d / (0.04 * size), 0.15, 1.0)
+    k[:, 3] *= np.clip(1.15 - _lookup(info, k[:, :2]) / (0.04 * size), 0.35, 1.0)
 
 
 # -- pixels under the markers -----------------------------------------------------------------------
@@ -219,7 +213,7 @@ def follow_markers(video, ev: Evidence, uv, vis, progress: Progress) -> Flow:
                 tol = max(1.0, 0.006 * ev.size[i - 1])
                 ok = (s1[:, 0] > 0) & (s2[:, 0] > 0) & (fb < tol) & vis[i - 1] & vis[i]
                 if ev.outline[i - 1] is not None:
-                    ok &= _lookup(ev.outline[i - 1], p0)[0] < 1
+                    ok &= _lookup(ev.outline[i - 1], p0) < 1
                 move[i - 1] = (q1 - q0)[:, 0]
                 weight[i - 1] = ok * np.exp(-fb / tol)
         prev = gray
@@ -275,9 +269,8 @@ def detect_contacts(sole, fps, conf, height):
 class Fit:
     """All data terms for one window of frames."""
 
-    def __init__(self, prop: sk.Proportions, cams: Cameras, kps, size, fps, opt: Options, outline=None):
+    def __init__(self, prop: sk.Proportions, cams: Cameras, kps, size, fps, opt: Options):
         self.prop, self.offs, self.cams, self.kps, self.fps, self.opt = prop, prop.offsets(), cams, kps, fps, opt
-        self.outline = outline
         self.size = np.maximum(size, 40.0)
         self.mpp = metres_per_pixel(kps, prop)  # converts keypoint depths to metres
         use = np.flatnonzero(~sk.KP_IS_FINGER | np.isin(sk.KP_ID, [92, 96, 100, 104, 108, 113, 117, 121, 125, 129]))
@@ -347,11 +340,9 @@ class Fit:
                 n.unary(cj, a, on[..., None] / 0.012**2 * r)
                 n.cost += float((on / 0.012**2 * np.minimum(r[..., 1] ** 2, 0.12**2)).sum() + ((self.contact - on) / 0.012**2 * 0.12**2).sum())
 
-        if self.flow is None and self.outline is None:
-            return
-        mp, mj = jac(self.markers)
-        muv, _, ju = self.cams.linearise(mp)
-        if self.flow is not None and len(mp) > 1:
+        if self.flow is not None and len(pos) > 1:
+            mp, mj = jac(self.markers)
+            muv, _, ju = self.cams.linearise(mp)
             r = (muv[1:] - muv[:-1]) - self.flow.move
             c = 0.010 * self.size[:-1, None]
             wk, rho = robust((r * r).sum(2) / c**2, 1.0)
@@ -362,19 +353,6 @@ class Fit:
             q = lambda x, y: np.einsum("tmki,tmkl,tm->tmil", x, y, w, optimize=True)  # noqa: E731
             v = lambda x: np.einsum("tmki,tmk,tm->tmi", x, r, w, optimize=True)  # noqa: E731
             n.pair(mj[:-1], mj[1:], q(ja, ja), -q(ja, jb), q(jb, jb), -v(ja), v(jb))
-        if self.outline is not None:
-            # No part of the skeleton may leave the character's outline.
-            r, gr = np.zeros(muv.shape[:2]), np.zeros(muv.shape)
-            for i, o in enumerate(self.outline):
-                if o is not None:
-                    r[i], gr[i] = _lookup(o, muv[i])
-            sig = 0.012 * self.size[:, None]
-            wk, rho = robust(r * r / (0.03 * self.size[:, None]) ** 2, 1.0)
-            w = 0.5 / sig**2
-            n.cost += float((w * rho * (0.03 * self.size[:, None]) ** 2).sum())
-            jj = np.einsum("tmk,tmki->tmi", gr, ju)
-            w = w * wk
-            n.unary(mj, np.einsum("tmi,tml,tm->tmil", jj, jj, w * np.ones(r.shape), optimize=True), jj * (w * r)[..., None])
 
     def run(self, pose, iterations, tol=1e-4):
         if self.pre:  # the distance to the camera is known better after a first fit
@@ -454,8 +432,6 @@ def fit_appearance(project, video, ev: Evidence, prop, cams, opt: Options, progr
         fit = Fit(prop, cams[slice(a, b)], e.kps, e.size, project.fps, opt)
         pose = fit.run(start.slice(a, b), 18, 1e-3)
         sub(0.35, "Solving body motion")
-        if opt.outline and any(o is not None for o in e.outline):
-            fit.outline = e.outline
         for _ in range(2 if opt.markers else 1):
             if opt.markers:
                 vis, uv, _ = visible_markers(pose, fit.offs, fit.cams, fit.mj, fit.mo, fit.mseg, prop.height / 1.8)

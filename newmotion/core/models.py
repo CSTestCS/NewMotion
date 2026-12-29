@@ -213,6 +213,11 @@ def _crop_transform(box, pad=1.25):
     return m, s
 
 
+def trust(score):
+    """0..1 weight of a joint from its detection score; guesses count for nothing."""
+    return np.clip((np.asarray(score) - 0.2) / 0.6, 0, 1)
+
+
 def estimate_pose(img: np.ndarray, box) -> np.ndarray:
     """Whole-body pose: (133, 4) of ``x``, ``y``, ``z`` in pixels and ``score``.
 
