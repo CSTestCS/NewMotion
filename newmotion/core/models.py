@@ -380,7 +380,8 @@ def guessed_joints(k, shape, box) -> np.ndarray:
             doubtful = (invented or squeezed) and k[below[0], 3] < 0.65
             if doubtful or out[knee]:
                 out[below] = True
-            if doubtful and np.linalg.norm(k[knee, :2] - k[hip, :2]) < 0.6 * torso and k[knee, 3] < 0.65:
+            # A knee squeezed towards the hip is invented too, however sure the network is of it.
+            if doubtful and np.linalg.norm(k[knee, :2] - k[hip, :2]) < 0.6 * torso:
                 out[knee] = True
     return out
 

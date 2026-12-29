@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from scipy.ndimage import gaussian_filter1d, maximum_filter1d
 
 from ..core import models, rot, solver
 from ..core import skeleton as sk
@@ -420,6 +421,9 @@ def detect_contacts(sole, fps, conf, height):
     return slow * np.clip(1.6 - low / (0.06 * height), 0, 1) * np.clip((conf - 0.2) / 0.3, 0, 1)
 
 
+LEG_SIGMA = 0.3  # radians a leg that is never seen may stray from hanging down
+
+
 class Fit:
     """All data terms for one window of frames."""
 
@@ -431,7 +435,16 @@ class Fit:
         self.ids = sk.KP_ID[use]
         self.obs = PointSet(sk.KP_JOINT[use], prop.kp_offsets[use])
         conf = np.clip(kps[:, self.ids, 3], 0, 1)
-        self.conf = np.clip((conf - 0.12) / 0.6, 0, 1.2) ** 2
+        # Scores this low are guesses: they must not steer a limb that nothing else holds.
+        self.conf = np.where(conf < 0.2, 0, np.clip((conf - 0.12) / 0.6, 0, 1.2) ** 2)
+        # A leg not seen for half a second, mostly because the picture ends above it, hangs naturally.
+        reach = 2 * round(0.5 * fps) + 1
+        seen = maximum_filter1d(models.trust(kps[:, [13, 14], 3]), reach, axis=0, mode="nearest")
+        unseen = 1 - gaussian_filter1d(seen, max(0.15 * fps, 0.5), axis=0, mode="nearest").clip(0, 1)
+        self.hang = np.zeros((len(kps), len(sk.BODY), 1))
+        for s, side in enumerate(("Left", "Right")):
+            for bone in ("UpLeg", "Leg"):
+                self.hang[:, list(sk.BODY).index(sk.INDEX[side + bone]), 0] = unseen[:, s]
         # Finger knuckles only help to orient the hand.
         self.conf[:, self.ids >= 91] *= 0.35
         rel = np.where(self.ids < 5, 0.8, 1.0)
@@ -475,6 +488,9 @@ class Fit:
             w0, k = col[9 + s], np.array([col[91 + 21 * s + q] for q in (1, 5, 9, 13, 17)])
             zz = self.kps[:, 91 + 21 * s + np.array([1, 5, 9, 13, 17]), 2] - self.kps[:, 91 + 21 * s, 2][:, None]
             relative_depth_term(n, j, pos, self.cams, k, np.full(5, w0), zz * self.mpp[:, None], self.conf[:, k] / 0.03**2, 0.05)
+
+        if self.hang.any():
+            solver.add_priors(n, ps, g, sk.BODY, self.hang, LEG_SIGMA)
 
         sp, sj = jac(self.smooth_pts)
         k = self.fps**2 * self.opt.smoothing

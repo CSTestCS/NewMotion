@@ -173,19 +173,22 @@ _define_priors()
 LIMIT_SIGMA = 0.06
 
 
-def add_priors(n: Normal, pose: Pose, g, active, weight=1.0):
-    """Anatomical priors on local rotations."""
+def add_priors(n: Normal, pose: Pose, g, active, weight=1.0, sigma=None):
+    """Anatomical priors on local rotations.
+
+    With ``sigma`` (radians) it is a plain pull towards the resting pose; ``weight`` may differ per frame and joint (T, J, 1).
+    """
     active = np.asarray(active)
     r = rot.log(pose.local[:, active])
     parent = sk.PARENT[active]
     gp = np.where((parent >= 0)[None, :, None, None], g[:, np.maximum(parent, 0)], np.eye(3))
     j = _left_jac_inv(r) @ np.swapaxes(gp, -1, -2)
-    w = weight / PRIOR_SIGMA[active] ** 2 * np.ones(r.shape)
+    w = weight / (PRIOR_SIGMA[active] if sigma is None else sigma) ** 2 * np.ones(r.shape)
     e = r - PRIOR_MEAN[active]
     where = {a: i for i, a in enumerate(active)}
     grad = w * e
     n.cost += float((grad * e).sum())
-    for joint, ax, lo, hi in LIMITS:
+    for joint, ax, lo, hi in LIMITS if sigma is None else ():
         k = where.get(joint)
         if k is None:
             continue

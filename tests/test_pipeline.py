@@ -116,6 +116,20 @@ def test_hidden_joints_are_inferred_from_the_rest():
     assert e.max() < 0.25
 
 
+def test_legs_that_are_never_seen_hang_naturally():
+    prop, truth, cams, kps, _ = walking()
+    below = [13, 14, 15, 16, *range(17, 23)]
+    kps[:, below, 3] = 0.0
+    kps[3, 13] = [*(kps[3, 11, :2] + [15, -25]), kps[3, 11, 2] - 60, 0.7]  # a single invented knee, above the hip
+    kps[..., :2] += np.random.default_rng(0).normal(0, 2, kps[..., :2].shape)
+    fit = track.Fit(prop, cams, kps, np.full(len(kps), 330.0), 24.0, track.Options(outline=False, markers=False))
+    pose = fit.run(truth.copy(), 18, 1e-3)
+    p = pose.fk(prop.offsets())[1][20:]
+    for side in ("Left", "Right"):
+        thigh = rot.unit(p[:, sk.INDEX[side + "Leg"]] - p[:, sk.INDEX[side + "UpLeg"]])
+        assert np.degrees(np.arccos(-thigh[:, 1])).max() < 30
+
+
 def test_joints_cut_off_by_the_picture_are_not_believed():
     from newmotion.core.models import guessed_joints
 
@@ -131,6 +145,9 @@ def test_joints_cut_off_by_the_picture_are_not_believed():
     cut[15:23, 1] = 370
     g = guessed_joints(cut, (400, 1280), np.array([240, 60, 360, 399]))
     assert g[13:23].all() and not g[:13].any()
+    # A knee pushed up to the hip is an invention even if the network is sure of it.
+    cut[13] = [330, 310, 0, 0.75]
+    assert guessed_joints(cut, (400, 1280), np.array([240, 60, 360, 399]))[13]
     # Something in front of a complete figure may stretch the box to the edge: feet that are clearly seen stay.
     k[:, 3] = 0.87
     assert not guessed_joints(k, (720, 1280), np.array([240, 60, 360, 719])).any()
